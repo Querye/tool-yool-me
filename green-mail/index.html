@@ -174,7 +174,7 @@
     <div class="note">
       첫 번째 시트를 검사합니다. 틀린 칸은 <b>자동 수정안</b>이 채워지며, 직접 고칠 수 있습니다.
       다운로드하면 원본과 같은 형식(.xls/.xlsx)으로 저장되며 수정 값만 바뀝니다.
-      .xlsx는 서식이 그대로 유지되고, .xls는 값은 유지되나 일부 서식(글꼴·테두리 등)이 빠질 수 있습니다.<br><br>
+      서식·내용은 그대로 유지됩니다.<br><br>
       모든 처리는 <b>브라우저 안에서만</b> 이루어집니다. 파일은 서버로 전송되지 않습니다.<br>
       <b>tool.yool.me</b> · 공무원 업무 도구 · <a href="/feedback/?tool=green-mail" style="color:var(--amber)">건의하기</a>
     </div>
@@ -258,9 +258,9 @@
       const rel = byTag(rels, 'Relationship').find(r => r.getAttribute('Id') === rid);
       const sheetPath = resolvePath('xl/workbook.xml', rel.getAttribute('Target'));
       const ssRel = byTag(rels, 'Relationship').find(r => /\/sharedStrings$/.test(r.getAttribute('Type')));
-      let shared = [];
+      let shared = [], ssPath = null;
       if(ssRel){
-        const ssPath = resolvePath('xl/workbook.xml', ssRel.getAttribute('Target'));
+        ssPath = resolvePath('xl/workbook.xml', ssRel.getAttribute('Target'));
         if(files[ssPath]){
           shared = byTag(xml(dec.decode(files[ssPath])), 'si').map(si =>
             byTag(si, 't').filter(t => t.parentNode.localName !== 'rPh').map(t => t.textContent).join(''));
@@ -269,7 +269,7 @@
       const raw = dec.decode(files[sheetPath]);
       const doc = xml(raw);
       if(doc.getElementsByTagName('parsererror').length) throw new Error('시트 XML을 읽을 수 없습니다.');
-      ctx = { kind:'xlsx', file:f, files, sheetPath, doc, decl: /^\s*<\?xml/.test(raw),
+      ctx = { kind:'xlsx', file:f, files, sheetPath, sheetRaw:raw, ssPath: files[ssPath] ? ssPath : null, sharedCount: shared.length,
               sheetName: sheet.getAttribute('name'), cells: readCells(doc, shared) };
       check();
     }catch(err){
@@ -293,7 +293,8 @@
     try{
       showMsg('info', '읽는 중…');
       await loadSheetJS();
-      const wb = XLSX.read(new Uint8Array(await f.arrayBuffer()), { type:'array', cellStyles:true });
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      const wb = XLSX.read(bytes, { type:'array' });
       const name = wb.SheetNames[0];
       const ws = wb.Sheets[name];
       const cells = [];
@@ -304,7 +305,7 @@
         const v = c.t === 's' ? String(c.v) : (c.w != null ? c.w : String(c.v));
         cells.push({ ref, col:m[1], row:parseInt(m[2],10), value:v });
       });
-      ctx = { kind:'xls', file:f, wb, ws, sheetName:name, cells };
+      ctx = { kind:'xls', file:f, bytes, sheetName:name, cells };
       check();
     }catch(err){
       ctx = null;
@@ -404,57 +405,213 @@
   }
 
   // ── 저장 ────────────────────────────────────────────────
-  function setCellText(c, text){
-    const ns = c.namespaceURI, doc = c.ownerDocument;
-    while(c.firstChild) c.removeChild(c.firstChild);
-    c.setAttribute('t', 'inlineStr');
-    const is = doc.createElementNS(ns, 'is');
-    const t = doc.createElementNS(ns, 't');
-    t.setAttributeNS('http://www.w3.org/XML/1998/namespace', 'xml:space', 'preserve');
-    t.textContent = text;
-    is.appendChild(t); c.appendChild(is);
-  }
+  // 원본 바이트를 최대한 유지: 고친 칸과 공유 문자열 목록만 바꾼다.
+  const xmlEsc = v => v.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+  const enc = new TextEncoder();
 
   dlBtn.addEventListener('click', () => {
     if(!ctx) return;
     const remain = issues.filter(it => validate(it.rule, it.input.value).length).length;
     if(remain && !confirm('아직 조건에 맞지 않는 칸이 ' + remain + '개 있습니다. 그래도 저장할까요?')) return;
-    if(ctx.kind === 'xls') return saveXls();
-    // 원본 DOM을 건드리지 않도록 복제본에 적용
-    const doc = ctx.doc.cloneNode(true);
-    const map = new Map();
-    byTag(doc, 'c').forEach((c, i) => map.set(i, c));
-    const origCells = byTag(ctx.doc, 'c');
-    let changed = 0;
-    issues.forEach(it => {
-      if(it.input.value === it.orig) return;
-      setCellText(map.get(origCells.indexOf(it.cell.el)), it.input.value);
-      changed++;
-    });
-    let out = new XMLSerializer().serializeToString(doc);
-    if(ctx.decl && !/^<\?xml/.test(out)) out = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + out;
-    const files = Object.assign({}, ctx.files);
-    files[ctx.sheetPath] = new TextEncoder().encode(out);
-    const data = fflate.zipSync(files, { level: 6 });
-    save(data, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', changed);
+    const todo = issues.filter(it => it.input.value !== it.orig);
+    if(!todo.length){ showMsg('info', '바뀐 값이 없어 저장하지 않았습니다.'); return; }
+    try{
+      if(ctx.kind === 'xls') save(saveXls(todo), 'application/vnd.ms-excel', todo.length);
+      else save(saveXlsx(todo), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', todo.length);
+    }catch(err){
+      showMsg('err', '저장하지 못했습니다: ' + esc(err.message || err));
+    }
   });
 
-  function saveXls(){
-    let changed = 0;
-    issues.forEach(it => {
-      const old = ctx.ws[it.cell.ref];
-      const prev = old ? Object.assign({}, old) : null;
-      it.prev = prev;
-      if(it.input.value === it.orig) return;
-      ctx.ws[it.cell.ref] = Object.assign({}, old, { t:'s', v:it.input.value, w:it.input.value });
-      delete ctx.ws[it.cell.ref].f;
-      changed++;
+  function saveXlsx(todo){
+    const files = Object.assign({}, ctx.files);
+    // 1) 공유 문자열 추가
+    let ssPath = ctx.ssPath, ssXml;
+    if(ssPath){
+      ssXml = dec.decode(files[ssPath]);
+    }else{
+      ssPath = 'xl/sharedStrings.xml';
+      ssXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="0" uniqueCount="0"></sst>';
+      const ct = dec.decode(files['[Content_Types].xml']).replace(/<\/Types>\s*$/,
+        '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>');
+      files['[Content_Types].xml'] = enc.encode(ct);
+      const rp = 'xl/_rels/workbook.xml.rels';
+      const rels = dec.decode(files[rp]).replace(/<\/Relationships>\s*$/,
+        '<Relationship Id="rIdGM1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>');
+      files[rp] = enc.encode(rels);
+    }
+    const pfx = (ssXml.match(/<(\w+:)?sst\b/) || [,''])[1] || '';
+    let idx = ctx.ssPath ? ctx.sharedCount : 0;
+    const added = [];
+    // 2) 시트의 해당 칸을 공유 문자열 참조로 바꿈
+    let sheet = ctx.sheetRaw;
+    todo.forEach(it => {
+      const ref = it.cell.ref;
+      const re = new RegExp('<((?:\\w+:)?c)\\b([^>]*?\\br="' + ref + '"[^>]*?)(\\/>|>[\\s\\S]*?<\\/\\1>)');
+      const m = sheet.match(re);
+      if(!m) throw new Error(ref + ' 칸을 찾지 못했습니다.');
+      const tag = m[1], cp = tag.slice(0, tag.length - 1);
+      const attrs = m[2].replace(/\s+t="[^"]*"/, '').replace(/\s*\/$/, '');
+      sheet = sheet.replace(m[0], '<' + tag + attrs + ' t="s"><' + cp + 'v>' + idx + '</' + cp + 'v></' + tag + '>');
+      added.push('<' + pfx + 'si><' + pfx + 't xml:space="preserve">' + xmlEsc(it.input.value) + '</' + pfx + 't></' + pfx + 'si>');
+      idx++;
     });
-    const data = XLSX.write(ctx.wb, { bookType:'xls', type:'array', cellStyles:true });
-    // 원본 상태로 되돌려 재저장·재검사가 원본 기준이 되도록 함
-    issues.forEach(it => { if(it.prev) ctx.ws[it.cell.ref] = it.prev; });
-    save(data, 'application/vnd.ms-excel', changed);
+    ssXml = ssXml.replace(new RegExp('<\\/' + pfx + 'sst>\\s*$'), added.join('') + '</' + pfx + 'sst>');
+    ssXml = ssXml.replace(/(<(?:\w+:)?sst\b[^>]*?\buniqueCount=")(\d+)"/, (_, a, n) => a + (+n + added.length) + '"')
+                 .replace(/(<(?:\w+:)?sst\b[^>]*?\bcount=")(\d+)"/, (_, a, n) => a + (+n + added.length) + '"');
+    files[ssPath] = enc.encode(ssXml);
+    files[ctx.sheetPath] = enc.encode(sheet);
+    return fflate.zipSync(files, { level: 6 });
   }
+
+  // .xls(BIFF8): 원본 파일에서 SST(공유 문자열)에 새 문자열을 덧붙이고
+  // 해당 칸(LABELSST)의 문자열 번호만 바꾼다. 다른 바이트는 그대로.
+  function saveXls(todo){
+    const CFB = XLSX.CFB;
+    const cfb = CFB.read(ctx.bytes, { type:'array' });
+    const ent = CFB.find(cfb, 'Workbook');
+    if(!ent) throw new Error('지원하지 않는 xls 형식입니다(Excel 97 이후 형식만 가능).');
+    const src = Uint8Array.from(ent.content);
+    const dv = new DataView(src.buffer);
+    // 전역 영역 레코드 훑기
+    let pos = 0, sstStart = -1, sstEnd = -1, sheets = [];
+    while(pos + 4 <= src.length){
+      const type = dv.getUint16(pos, true), size = dv.getUint16(pos + 2, true);
+      if(type === 0x002F) throw new Error('암호가 걸린 xls는 지원하지 않습니다.');
+      if(type === 0x0085) sheets.push(pos + 4);
+      if(type === 0x00FC){ sstStart = pos; sstEnd = pos + 4 + size; }
+      else if(type === 0x003C && sstEnd === pos) sstEnd = pos + 4 + size;
+      pos += 4 + size;
+      if(type === 0x000A) break; // EOF(전역)
+    }
+    if(sstStart < 0) throw new Error('공유 문자열(SST)이 없는 xls입니다.');
+    // 새 문자열을 CONTINUE 레코드로 만든다 (UTF-16LE, 레코드당 8224바이트 이하)
+    const recs = []; let cur = [];
+    const flush = () => { if(cur.length){ recs.push(cur); cur = []; } };
+    const strs = todo.map(it => {
+      const v = it.input.value, b = new Uint8Array(3 + v.length * 2);
+      b[0] = v.length & 255; b[1] = v.length >> 8; b[2] = 1;
+      for(let i=0; i<v.length; i++){ const c = v.charCodeAt(i); b[3+i*2] = c & 255; b[4+i*2] = c >> 8; }
+      return b;
+    });
+    let curLen = 0;
+    strs.forEach(b => {
+      if(b.length > 8224) throw new Error('문자열이 너무 깁니다.');
+      if(curLen + b.length > 8224){ flush(); curLen = 0; }
+      cur.push(b); curLen += b.length;
+    });
+    flush();
+    const extra = recs.reduce((n, r) => n + 4 + r.reduce((m, b) => m + b.length, 0), 0);
+    const out = new Uint8Array(src.length + extra);
+    out.set(src.subarray(0, sstEnd), 0);
+    let o = sstEnd;
+    const odv = new DataView(out.buffer);
+    recs.forEach(r => {
+      const len = r.reduce((m, b) => m + b.length, 0);
+      odv.setUint16(o, 0x003C, true); odv.setUint16(o + 2, len, true); o += 4;
+      r.forEach(b => { out.set(b, o); o += b.length; });
+    });
+    out.set(src.subarray(sstEnd), o);
+    // SST 머리: 전체 개수, 고유 개수
+    const total = odv.getUint32(sstStart + 4, true), uniq = odv.getUint32(sstStart + 8, true);
+    odv.setUint32(sstStart + 4, total + strs.length, true);
+    odv.setUint32(sstStart + 8, uniq + strs.length, true);
+    // BOUNDSHEET의 시트 위치 보정
+    sheets.forEach(p => {
+      const q = p + (p >= sstEnd ? extra : 0);
+      odv.setUint32(q, odv.getUint32(q, true) + extra, true);
+    });
+    // 첫 시트 영역에서 LABELSST 칸 번호 교체
+    const first = sheets[0] + (sheets[0] >= sstEnd ? extra : 0);
+    let sp = odv.getUint32(first, true);
+    const want = new Map(todo.map((it, i) => [ (it.cell.row - 1) + ':' + colIndex(it.cell.col), uniq + i ]));
+    const done = new Set();
+    while(sp + 4 <= out.length){
+      const type = odv.getUint16(sp, true), size = odv.getUint16(sp + 2, true);
+      if(type === 0x00FD){
+        const key = odv.getUint16(sp + 4, true) + ':' + odv.getUint16(sp + 6, true);
+        if(want.has(key)){ odv.setUint32(sp + 10, want.get(key), true); done.add(key); }
+      }
+      sp += 4 + size;
+      if(type === 0x000A) break;
+    }
+    const miss = todo.filter((it, i) => !done.has((it.cell.row - 1) + ':' + colIndex(it.cell.col)));
+    if(miss.length) throw new Error(miss.map(it => it.cell.ref).join(', ') + ' 칸은 일반 문자열 칸이 아니라 고칠 수 없습니다.');
+    // 컨테이너는 원본 그대로 두고 Workbook 스트림만 교체
+    const direct = cfbReplaceStream(ctx.bytes, 'Workbook', out);
+    if(direct) return direct;
+    CFB.utils.cfb_del(cfb, '/Workbook');
+    CFB.utils.cfb_add(cfb, '/Workbook', out);
+    return CFB.write(cfb, { type:'array', fileType:'cfb' });
+  }
+
+  // OLE(CFB) 파일에서 일반 섹터에 저장된 스트림을 늘려 교체. 불가하면 null.
+  function cfbReplaceStream(src, name, data){
+    const dv0 = new DataView(src.buffer, src.byteOffset, src.byteLength);
+    if(dv0.getUint32(0, true) !== 0xE011CFD0) return null;
+    const SS = 1 << dv0.getUint16(30, true);
+    if(SS !== 512) return null;
+    const nFat = dv0.getUint32(44, true), dirStart = dv0.getUint32(48, true);
+    const miniCut = dv0.getUint32(56, true);
+    if(dv0.getUint32(68, true) !== 0xFFFFFFFE || nFat > 109) return null; // DIFAT 확장 미지원
+    const off = sec => 512 + sec * SS;
+    const fatSecs = [];
+    for(let i=0; i<nFat; i++) fatSecs.push(dv0.getUint32(76 + i*4, true));
+    const fat = [];
+    fatSecs.forEach(fs => { for(let i=0; i<SS/4; i++) fat.push(dv0.getUint32(off(fs) + i*4, true)); });
+    const chain = st => { const c = []; for(let x=st; x < 0xFFFFFFFA && c.length < fat.length; x = fat[x]) c.push(x); return c; };
+    // 디렉터리에서 스트림 찾기
+    let entOff = -1;
+    for(const ds of chain(dirStart)){
+      for(let k=0; k<SS/128; k++){
+        const e = off(ds) + k*128, nl = dv0.getUint16(e + 64, true);
+        if(src[e + 66] !== 2 || nl < 2) continue;
+        let nm = ''; for(let i=0; i<nl/2-1; i++) nm += String.fromCharCode(dv0.getUint16(e + i*2, true));
+        if(nm === name){ entOff = e; break; }
+      }
+      if(entOff >= 0) break;
+    }
+    if(entOff < 0) return null;
+    const oldSize = dv0.getUint32(entOff + 120, true);
+    if(oldSize < miniCut || data.length < miniCut) return null;
+    const secs = chain(dv0.getUint32(entOff + 116, true));
+    if(secs.length < Math.ceil(oldSize / SS)) return null;
+    const need = Math.ceil(data.length / SS);
+    let nSec = Math.ceil((src.length - 512) / SS);
+    const newFatSecs = [];
+    while(secs.length < need){
+      // FAT 용량 부족 시 FAT 섹터 추가
+      if(nSec >= fat.length){
+        if(fatSecs.length + newFatSecs.length >= 109) return null;
+        const fs = nSec++;
+        for(let i=0; i<SS/4; i++) fat.push(0xFFFFFFFF);
+        fat[fs] = 0xFFFFFFFD; newFatSecs.push(fs);
+        continue;
+      }
+      if(fat[nSec] !== 0xFFFFFFFF) return null;
+      secs.push(nSec++);
+    }
+    for(let i=0; i<secs.length - 1; i++) fat[secs[i]] = secs[i+1];
+    fat[secs[secs.length - 1]] = 0xFFFFFFFE;
+    // 출력
+    const out = new Uint8Array(512 + nSec * SS);
+    out.set(src.subarray(0, Math.min(src.length, out.length)));
+    const dv = new DataView(out.buffer);
+    const allFat = fatSecs.concat(newFatSecs);
+    dv.setUint32(44, allFat.length, true);
+    allFat.forEach((fs, i) => {
+      dv.setUint32(76 + i*4, fs, true);
+      for(let j=0; j<SS/4; j++) dv.setUint32(off(fs) + j*4, fat[i*(SS/4) + j], true);
+    });
+    secs.forEach((sc, i) => {
+      const chunk = data.subarray(i*SS, (i+1)*SS);
+      out.fill(0, off(sc), off(sc) + SS);
+      out.set(chunk, off(sc));
+    });
+    dv.setUint32(entOff + 120, data.length, true);
+    return out;
+  }
+  function colIndex(col){ return col.split('').reduce((a,ch) => a*26 + ch.charCodeAt(0)-64, 0) - 1; }
 
   function save(data, type, changed){
     const name = ctx.file.name.replace(/\.(xlsx?)$/i, '_수정.$1');

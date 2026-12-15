@@ -196,7 +196,7 @@
     </div>
 
     <div class="note">
-      첫 번째 시트를 불러와 전체 목록을 보여줍니다. 검사 대상 칸은 직접 고칠 수 있고,
+      첫 번째 시트를 불러와 전체 목록을 보여줍니다. A~D열의 값이 있는 칸은 직접 고칠 수 있고,
       <b>검사</b>는 실패한 행만, <b>자동 수정</b>은 실패한 칸을 조건에 맞게 자릅니다.
       다운로드하면 원본과 같은 형식(.xls/.xlsx)으로 저장되며 수정 값만 바뀝니다.
       서식·내용은 그대로 유지됩니다.<br><br>
@@ -222,6 +222,9 @@
         fix: v => Array.from(v).slice(0,15).join('').trimEnd() },
     ]},
   ];
+
+  // 직접 고칠 수 있는 열 (조건이 없는 열은 검사 없이 수정만)
+  const EDIT_COLS = ['A','B','C','D'];
 
   const $ = id => document.getElementById(id);
   const drop=$('drop'), fileInput=$('fileInput'), fileName=$('fileName'),
@@ -335,7 +338,7 @@
         const m = ref.match(/^([A-Z]+)(\d+)$/);
         if(!m || c.v == null) return;
         const v = c.t === 's' ? String(c.v) : (c.w != null ? c.w : String(c.v));
-        cells.push({ ref, col:m[1], row:parseInt(m[2],10), value:v });
+        cells.push({ ref, col:m[1], row:parseInt(m[2],10), value:v, num: c.t === 'n' });
       });
       ctx = { kind:'xls', file:f, bytes, sheetName:name, cells };
       renderList();
@@ -370,7 +373,7 @@
           v = ve ? ve.textContent : '';
           if(t === 's') v = shared[parseInt(v,10)] ?? '';
         }
-        out.push({ el:c, ref, col, row:rowNum, value:v });
+        out.push({ el:c, ref, col, row:rowNum, value:v, num: (!t || t === 'n') && v !== '' });
       });
     });
     return out;
@@ -390,7 +393,12 @@
   }
 
   // ── 전체 목록 ───────────────────────────────────────────
-  function ruleOf(col){ return RULES.find(r => r.col === col); }
+  function ruleOf(col){
+    return RULES.find(r => r.col === col) || (EDIT_COLS.includes(col) ? { col, label:'', checks:[] } : null);
+  }
+  const isNum = v => /^-?\d+(\.\d+)?$/.test(v);
+  // 원래 숫자 칸이고 새 값도 숫자면 숫자로 저장
+  const asNum = it => { const v = it.input.value.trim(); return it.cell.num && isNum(v) && !/^-?0\d/.test(v); };
 
   function renderList(){
     const skipRow = hasHeader.checked ? 1 : 0;
@@ -400,6 +408,7 @@
       byRow.get(c.row).set(c.col, c);
       if(c.value !== '') colSet.add(c.col);
     });
+    EDIT_COLS.forEach(c => colSet.add(c));
     const cols = Array.from(colSet).sort((a,b) => colIndex(a) - colIndex(b));
     const hdr = skipRow ? (byRow.get(1) || new Map()) : new Map();
     theadEl.innerHTML = '<tr><th>행</th>' + cols.map(c => {
@@ -491,7 +500,7 @@
       if(ctx.kind === 'xls') save(saveXls(todo), 'application/vnd.ms-excel', todo.length);
       else save(saveXlsx(todo), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', todo.length);
     }catch(err){
-      showMsg('err', '저장하지 못했습니다: ' + esc(err.message || err));
+      showMsg('err', '저장하지 못했습니다: ' + esc(err.message || err)); console.error(err.stack);
     }
   });
 
@@ -524,6 +533,10 @@
       if(!m) throw new Error(ref + ' 칸을 찾지 못했습니다.');
       const tag = m[1], cp = tag.slice(0, tag.length - 1);
       const attrs = m[2].replace(/\s+t="[^"]*"/, '').replace(/\s*\/$/, '');
+      if(asNum(it)){
+        sheet = sheet.replace(m[0], '<' + tag + attrs + '><' + cp + 'v>' + Number(it.input.value.trim()) + '</' + cp + 'v></' + tag + '>');
+        return;
+      }
       sheet = sheet.replace(m[0], '<' + tag + attrs + ' t="s"><' + cp + 'v>' + idx + '</' + cp + 'v></' + tag + '>');
       added.push('<' + pfx + 'si><' + pfx + 't xml:space="preserve">' + xmlEsc(it.input.value) + '</' + pfx + 't></' + pfx + 'si>');
       idx++;
@@ -557,10 +570,48 @@
       if(type === 0x000A) break; // EOF(전역)
     }
     if(sstStart < 0) throw new Error('공유 문자열(SST)이 없는 xls입니다.');
-    // 새 문자열을 CONTINUE 레코드로 만든다 (UTF-16LE, 레코드당 8224바이트 이하)
+
+    // 첫 시트에서 고칠 칸의 레코드 찾기
+    const keyOf = it => (it.cell.row - 1) + ':' + colIndex(it.cell.col);
+    const loc = new Map();
+    for(let sp = dv.getUint32(sheets[0], true); sp + 4 <= src.length; ){
+      const type = dv.getUint16(sp, true), size = dv.getUint16(sp + 2, true);
+      const r = size >= 4 ? dv.getUint16(sp + 4, true) : -1, c = size >= 4 ? dv.getUint16(sp + 6, true) : -1;
+      if(type === 0x00FD || type === 0x027E || type === 0x0203) loc.set(r + ':' + c, { type, at: sp, size, row:r, col:c });
+      else if(type === 0x00BD){
+        const last = dv.getUint16(sp + 4 + size - 2, true);
+        const rec = { type, at: sp, size, row:r, first:c, last };
+        for(let k = c; k <= last; k++) loc.set(r + ':' + k, { type, at: sp, rec, k });
+      }
+      sp += 4 + size;
+      if(type === 0x000A) break;
+    }
+    // 숫자를 RK 값으로 (불가하면 null)
+    const toRK = n => {
+      if(Number.isInteger(n) && n >= -(1 << 29) && n < (1 << 29)) return (n << 2) | 2;
+      const h = Math.round(n * 100);
+      if(Math.abs(h) < (1 << 29) && h / 100 === n) return (h << 2) | 3;
+      const b = new DataView(new ArrayBuffer(8)); b.setFloat64(0, n, true);
+      if(b.getUint32(0, true) === 0 && (b.getUint32(4, true) & 3) === 0) return b.getInt32(4, true);
+      return null;
+    };
+    // 칸마다 저장 방법 결정
+    const plan = todo.map(it => {
+      const l = loc.get(keyOf(it));
+      if(!l) throw new Error(it.cell.ref + ' 칸은 수식 등 고칠 수 없는 칸입니다.');
+      const num = asNum(it), n = Number(it.input.value.trim());
+      const rk = num ? toRK(n) : null;
+      if(l.type === 0x00BD) return { l, rk, str: rk == null, num: num ? n : null };
+      if(l.type === 0x027E) return rk != null ? { l, rk } : (num ? { l, dbl:n, resize:true } : { l, str:true });
+      if(l.type === 0x0203) return num ? { l, dbl:n } : { l, str:true };
+      return { l, str:true };
+    });
+    const strTodo = todo.filter((it, i) => plan[i].str);
+
+    // 새 문자열을 SST 뒤 CONTINUE 레코드로 덧붙임 (UTF-16LE, 레코드당 8224바이트 이하)
     const recs = []; let cur = [];
     const flush = () => { if(cur.length){ recs.push(cur); cur = []; } };
-    const strs = todo.map(it => {
+    const strs = strTodo.map(it => {
       const v = it.input.value, b = new Uint8Array(3 + v.length * 2);
       b[0] = v.length & 255; b[1] = v.length >> 8; b[2] = 1;
       for(let i=0; i<v.length; i++){ const c = v.charCodeAt(i); b[3+i*2] = c & 255; b[4+i*2] = c >> 8; }
@@ -574,41 +625,146 @@
     });
     flush();
     const extra = recs.reduce((n, r) => n + 4 + r.reduce((m, b) => m + b.length, 0), 0);
-    const out = new Uint8Array(src.length + extra);
+    let out = new Uint8Array(src.length + extra);
     out.set(src.subarray(0, sstEnd), 0);
     let o = sstEnd;
-    const odv = new DataView(out.buffer);
+    let odv = new DataView(out.buffer);
     recs.forEach(r => {
       const len = r.reduce((m, b) => m + b.length, 0);
       odv.setUint16(o, 0x003C, true); odv.setUint16(o + 2, len, true); o += 4;
       r.forEach(b => { out.set(b, o); o += b.length; });
     });
     out.set(src.subarray(sstEnd), o);
-    // SST 머리: 전체 개수, 고유 개수
     const total = odv.getUint32(sstStart + 4, true), uniq = odv.getUint32(sstStart + 8, true);
     odv.setUint32(sstStart + 4, total + strs.length, true);
     odv.setUint32(sstStart + 8, uniq + strs.length, true);
-    // BOUNDSHEET의 시트 위치 보정
-    sheets.forEach(p => {
-      const q = p + (p >= sstEnd ? extra : 0);
-      odv.setUint32(q, odv.getUint32(q, true) + extra, true);
-    });
-    // 첫 시트 영역에서 LABELSST 칸 번호 교체
-    const first = sheets[0] + (sheets[0] >= sstEnd ? extra : 0);
-    let sp = odv.getUint32(first, true);
-    const want = new Map(todo.map((it, i) => [ (it.cell.row - 1) + ':' + colIndex(it.cell.col), uniq + i ]));
-    const done = new Set();
-    while(sp + 4 <= out.length){
-      const type = odv.getUint16(sp, true), size = odv.getUint16(sp + 2, true);
-      if(type === 0x00FD){
-        const key = odv.getUint16(sp + 4, true) + ':' + odv.getUint16(sp + 6, true);
-        if(want.has(key)){ odv.setUint32(sp + 10, want.get(key), true); done.add(key); }
+    const bsPos = sheets.map(p => p + (p >= sstEnd ? extra : 0));
+    bsPos.forEach(q => odv.setUint32(q, odv.getUint32(q, true) + extra, true));
+    // 각 시트 INDEX 레코드의 절대 위치(ibXF, DBCELL 위치)도 SST가 늘어난 만큼 이동
+    if(extra) bsPos.forEach(q => {
+      for(let sp = odv.getUint32(q, true); sp + 4 <= out.length; ){
+        const type = odv.getUint16(sp, true), size = odv.getUint16(sp + 2, true);
+        if(type === 0x020B){
+          for(let k = sp + 4 + 12; k + 4 <= sp + 4 + size; k += 4){
+            const v = odv.getUint32(k, true); if(v) odv.setUint32(k, v + extra, true);
+          }
+        }
+        sp += 4 + size;
+        if(type === 0x000A) break;
       }
-      sp += 4 + size;
-      if(type === 0x000A) break;
-    }
-    const miss = todo.filter((it, i) => !done.has((it.cell.row - 1) + ':' + colIndex(it.cell.col)));
-    if(miss.length) throw new Error(miss.map(it => it.cell.ref).join(', ') + ' 칸은 일반 문자열 칸이 아니라 고칠 수 없습니다.');
+    });
+    let si = 0;
+    plan.forEach(pl => { if(pl.str) pl.isst = uniq + si++; });
+
+    // 1) 크기가 같은 수정은 제자리에서
+    const jobs = [], mulrk = new Map();
+    plan.forEach(pl => {
+      const at = pl.l.at + extra, t = pl.l.type;
+      if(t === 0x00BD){
+        if(!mulrk.has(pl.l.rec)) mulrk.set(pl.l.rec, new Map());
+        mulrk.get(pl.l.rec).set(pl.l.k, pl);
+      }else if(pl.resize){                              // RK → NUMBER (18바이트)
+        const nb = new Uint8Array(18), d = new DataView(nb.buffer);
+        d.setUint16(0, 0x0203, true); d.setUint16(2, 14, true);
+        nb.set(out.subarray(at + 4, at + 10), 4); d.setFloat64(10, pl.dbl, true);
+        jobs.push({ at, oldLen: 4 + pl.l.size, nb });
+      }else if(pl.str && t === 0x0203){                 // NUMBER → LABELSST (14바이트)
+        const nb = new Uint8Array(14), d = new DataView(nb.buffer);
+        d.setUint16(0, 0x00FD, true); d.setUint16(2, 10, true);
+        nb.set(out.subarray(at + 4, at + 10), 4); d.setUint32(10, pl.isst, true);
+        jobs.push({ at, oldLen: 4 + pl.l.size, nb });
+      }else if(pl.str){                                 // LABELSST / RK → LABELSST (같은 크기)
+        odv.setUint16(at, 0x00FD, true);
+        odv.setUint32(at + 10, pl.isst, true);
+      }else if(pl.dbl != null){
+        odv.setFloat64(at + 10, pl.dbl, true);
+      }else{
+        odv.setInt32(at + 10, pl.rk, true);
+      }
+    });
+    // MULRK: 문자열이 섞이면 RK/MULRK/LABELSST 레코드로 나눔
+    mulrk.forEach((edits, rec) => {
+      const at = rec.at + extra;
+      const cellsK = [];
+      for(let k = rec.first; k <= rec.last; k++){
+        const p = at + 4 + 4 + (k - rec.first) * 6;
+        cellsK.push({ k, xf: odv.getUint16(p, true), rk: odv.getInt32(p + 2, true), pl: edits.get(k) });
+      }
+      if(![...edits.values()].some(pl => pl.str)){
+        cellsK.forEach((c, i) => { if(c.pl) odv.setInt32(at + 4 + 4 + i * 6 + 2, c.pl.rk, true); });
+        return;
+      }
+      const parts = []; let run = [];
+      const rkRec = list => {
+        if(list.length === 1){
+          const nb = new Uint8Array(14), d = new DataView(nb.buffer);
+          d.setUint16(0, 0x027E, true); d.setUint16(2, 10, true);
+          d.setUint16(4, rec.row, true); d.setUint16(6, list[0].k, true);
+          d.setUint16(8, list[0].xf, true); d.setInt32(10, list[0].rk, true);
+          return nb;
+        }
+        const nb = new Uint8Array(4 + 6 + list.length * 6), d = new DataView(nb.buffer);
+        d.setUint16(0, 0x00BD, true); d.setUint16(2, nb.length - 4, true);
+        d.setUint16(4, rec.row, true); d.setUint16(6, list[0].k, true);
+        list.forEach((c, i) => { d.setUint16(8 + i*6, c.xf, true); d.setInt32(10 + i*6, c.rk, true); });
+        d.setUint16(nb.length - 2, list[list.length - 1].k, true);
+        return nb;
+      };
+      cellsK.forEach(c => {
+        if(c.pl && c.pl.str){
+          if(run.length){ parts.push(rkRec(run)); run = []; }
+          const nb = new Uint8Array(14), d = new DataView(nb.buffer);
+          d.setUint16(0, 0x00FD, true); d.setUint16(2, 10, true);
+          d.setUint16(4, rec.row, true); d.setUint16(6, c.k, true);
+          d.setUint16(8, c.xf, true); d.setUint32(10, c.pl.isst, true);
+          parts.push(nb);
+        }else{
+          if(c.pl) c.rk = c.pl.rk;
+          run.push(c);
+        }
+      });
+      if(run.length) parts.push(rkRec(run));
+      const nb = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+      let q = 0; parts.forEach(p => { nb.set(p, q); q += p.length; });
+      jobs.push({ at, oldLen: 4 + rec.size, nb });
+    });
+
+    // 2) 크기가 바뀌는 수정: 뒤에서부터 적용하며 INDEX/DBCELL/BOUNDSHEET 위치 보정
+    jobs.sort((a, b) => b.at - a.at).forEach(j => {
+      const delta = j.nb.length - j.oldLen, P = j.at;
+      const nbuf = new Uint8Array(out.length + delta);
+      nbuf.set(out.subarray(0, P), 0);
+      nbuf.set(j.nb, P);
+      nbuf.set(out.subarray(P + j.oldLen), P + j.nb.length);
+      const d = new DataView(nbuf.buffer);
+      if(delta){
+        bsPos.forEach(q => { const v = d.getUint32(q, true); if(v > P) d.setUint32(q, v + delta, true); });
+        let fixedDb = false;
+        for(let sp = d.getUint32(bsPos[0], true); sp + 4 <= nbuf.length; ){
+          const type = d.getUint16(sp, true), size = d.getUint16(sp + 2, true);
+          if(type === 0x020B){                          // INDEX: DBCELL 절대 위치
+            for(let q = sp + 4 + 16; q + 4 <= sp + 4 + size; q += 4){
+              const v = d.getUint32(q, true); if(v > P) d.setUint32(q, v + delta, true);
+            }
+          }else if(type === 0x00D7 && !fixedDb && sp > P){ // 바뀐 칸이 속한 블록의 DBCELL
+            fixedDb = true;
+            const oldDb = sp - delta, back = d.getUint32(sp + 4, true), blockStart = oldDb - back;
+            if(blockStart <= P){
+              d.setUint32(sp + 4, back + delta, true);
+              let cum = blockStart + 20;
+              for(let q = sp + 8; q + 2 <= sp + 4 + size; q += 2){
+                cum += d.getUint16(q, true);
+                if(cum > P){ d.setUint16(q, d.getUint16(q, true) + delta, true); break; }
+              }
+            }
+          }
+          sp += 4 + size;
+          if(type === 0x000A) break;
+        }
+      }
+      out = nbuf;
+    });
+
     // 컨테이너는 원본 그대로 두고 Workbook 스트림만 교체
     const direct = cfbReplaceStream(ctx.bytes, 'Workbook', out);
     if(direct) return direct;

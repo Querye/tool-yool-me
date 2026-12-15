@@ -109,6 +109,22 @@
   .msg b{color:var(--ink)}
 
   .result{margin-top:16px;display:none}
+  .bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+  button.sub{
+    border:2px solid var(--line);background:#f0ece0;color:var(--ink);
+    font-family:inherit;font-size:12px;font-weight:700;padding:7px 14px;cursor:pointer;
+    box-shadow:2px 2px 0 var(--line);
+  }
+  button.sub:hover:not(:disabled){background:#fff}
+  button.sub:active:not(:disabled){transform:translate(2px,2px);box-shadow:0 0 0 var(--line)}
+  button.sub:disabled{opacity:.45;cursor:not-allowed}
+  button.sub.on,button.sub.on:hover{background:var(--ink);color:var(--paper)}
+  .bar .view{font-size:11px;color:var(--dim);margin-left:auto}
+  .scroll{max-height:60vh;overflow:auto;border:1px solid #9a9689}
+  .scroll th{position:sticky;top:0;z-index:1}
+  td.ro{color:var(--dim);white-space:nowrap}
+  td.edit{min-width:180px}
+  tr.hide{display:none}
   .result.show{display:block}
   table{width:100%;border-collapse:collapse;font-size:12px;background:#f0ece0}
   th,td{border:1px solid #9a9689;padding:5px 7px;text-align:left;vertical-align:top}
@@ -164,15 +180,24 @@
     <div class="msg" id="msg"></div>
 
     <div class="result" id="result">
-      <table>
-        <thead><tr><th>셀</th><th>원래 값</th><th>수정 값</th></tr></thead>
-        <tbody id="rows"></tbody>
-      </table>
+      <div class="bar">
+        <button class="sub" id="checkBtn">검사</button>
+        <button class="sub" id="allBtn">전체 보기</button>
+        <button class="sub" id="fixBtn">자동 수정</button>
+        <span class="view" id="viewLabel"></span>
+      </div>
+      <div class="scroll">
+        <table>
+          <thead id="thead"></thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
       <button class="go" id="dlBtn">수정한 파일 다운로드</button>
     </div>
 
     <div class="note">
-      첫 번째 시트를 검사합니다. 틀린 칸은 <b>자동 수정안</b>이 채워지며, 직접 고칠 수 있습니다.
+      첫 번째 시트를 불러와 전체 목록을 보여줍니다. 검사 대상 칸은 직접 고칠 수 있고,
+      <b>검사</b>는 실패한 행만, <b>자동 수정</b>은 실패한 칸을 조건에 맞게 자릅니다.
       다운로드하면 원본과 같은 형식(.xls/.xlsx)으로 저장되며 수정 값만 바뀝니다.
       서식·내용은 그대로 유지됩니다.<br><br>
       모든 처리는 <b>브라우저 안에서만</b> 이루어집니다. 파일은 서버로 전송되지 않습니다.<br>
@@ -200,7 +225,8 @@
 
   const $ = id => document.getElementById(id);
   const drop=$('drop'), fileInput=$('fileInput'), fileName=$('fileName'),
-        msg=$('msg'), result=$('result'), rowsEl=$('rows'), dlBtn=$('dlBtn'),
+        msg=$('msg'), result=$('result'), rowsEl=$('rows'), dlBtn=$('dlBtn'), theadEl=$('thead'),
+        checkBtn=$('checkBtn'), allBtn=$('allBtn'), fixBtn=$('fixBtn'), viewLabel=$('viewLabel'),
         hasHeader=$('hasHeader'), rulesBox=$('rulesBox');
 
   rulesBox.innerHTML = '<b>검사 조건</b>' + RULES.map(r =>
@@ -208,7 +234,7 @@
   ).join('<br>');
 
   let ctx = null;      // {file, files, sheetPath, doc, cells}
-  let issues = [];     // [{cell, ref, orig, input}]
+  let items = [];      // 수정 가능한 칸 [{cell, rule, orig, input, tr}]
 
   function esc(s){ return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
   function showMsg(type, html){ msg.className='msg show '+type; msg.innerHTML=html; }
@@ -222,7 +248,13 @@
     if(e.dataTransfer.files.length) load(e.dataTransfer.files[0]);
   });
   fileInput.addEventListener('change', e=>{ if(e.target.files.length) load(e.target.files[0]); fileInput.value=''; });
-  hasHeader.addEventListener('change', ()=>{ if(ctx) check(); });
+  hasHeader.addEventListener('change', ()=>{
+    if(!ctx) return;
+    if(items.some(it => it.input.value !== it.orig) && !confirm('수정한 내용이 초기화됩니다. 계속할까요?')){
+      hasHeader.checked = !hasHeader.checked; return;
+    }
+    renderList();
+  });
 
   // ── 파일 읽기 ───────────────────────────────────────────
   const dec = new TextDecoder('utf-8');
@@ -271,7 +303,7 @@
       if(doc.getElementsByTagName('parsererror').length) throw new Error('시트 XML을 읽을 수 없습니다.');
       ctx = { kind:'xlsx', file:f, files, sheetPath, sheetRaw:raw, ssPath: files[ssPath] ? ssPath : null, sharedCount: shared.length,
               sheetName: sheet.getAttribute('name'), cells: readCells(doc, shared) };
-      check();
+      renderList();
     }catch(err){
       ctx = null;
       showMsg('err', '파일을 읽지 못했습니다: ' + esc(err.message || err));
@@ -306,7 +338,7 @@
         cells.push({ ref, col:m[1], row:parseInt(m[2],10), value:v });
       });
       ctx = { kind:'xls', file:f, bytes, sheetName:name, cells };
-      check();
+      renderList();
     }catch(err){
       ctx = null;
       showMsg('err', '파일을 읽지 못했습니다: ' + esc(err.message || err));
@@ -357,52 +389,92 @@
     return v;
   }
 
-  function check(){
+  // ── 전체 목록 ───────────────────────────────────────────
+  function ruleOf(col){ return RULES.find(r => r.col === col); }
+
+  function renderList(){
     const skipRow = hasHeader.checked ? 1 : 0;
-    issues = [];
-    let checked = 0;
-    for(const rule of RULES){
-      for(const cell of ctx.cells){
-        if(cell.col !== rule.col || cell.row <= skipRow || cell.value === '') continue;
-        checked++;
-        const bad = validate(rule, cell.value);
-        if(bad.length) issues.push({ cell, rule, bad, orig:cell.value, fix:autoFix(rule, cell.value) });
-      }
-    }
-    issues.sort((a,b) => a.cell.row - b.cell.row || a.cell.col.localeCompare(b.cell.col));
-    render(checked);
+    const byRow = new Map(), colSet = new Set(RULES.map(r => r.col));
+    ctx.cells.forEach(c => {
+      if(!byRow.has(c.row)) byRow.set(c.row, new Map());
+      byRow.get(c.row).set(c.col, c);
+      if(c.value !== '') colSet.add(c.col);
+    });
+    const cols = Array.from(colSet).sort((a,b) => colIndex(a) - colIndex(b));
+    const hdr = skipRow ? (byRow.get(1) || new Map()) : new Map();
+    theadEl.innerHTML = '<tr><th>행</th>' + cols.map(c => {
+      const h = hdr.get(c), r = ruleOf(c);
+      return '<th>' + c + (h && h.value ? ' ' + esc(h.value) : (r ? ' ' + esc(r.label) : '')) + '</th>';
+    }).join('') + '</tr>';
+    rowsEl.innerHTML = '';
+    items = [];
+    const rowNums = Array.from(byRow.keys()).filter(r => r > skipRow).sort((a,b) => a-b);
+    const frag = document.createDocumentFragment();
+    rowNums.forEach(rn => {
+      const row = byRow.get(rn);
+      if(!Array.from(row.values()).some(c => c.value !== '')) return;
+      const tr = document.createElement('tr');
+      const td0 = document.createElement('td'); td0.className = 'num'; td0.textContent = rn; tr.appendChild(td0);
+      tr._items = [];
+      cols.forEach(col => {
+        const td = document.createElement('td'), cell = row.get(col), rule = ruleOf(col);
+        if(rule && cell && cell.value !== ''){
+          td.className = 'edit';
+          td.innerHTML = '<input type="text"><span class="cnt"></span>';
+          const it = { cell, rule, orig:cell.value, input:td.querySelector('input'), cnt:td.querySelector('.cnt'), tr };
+          it.input.value = cell.value;
+          it.input.addEventListener('input', () => mark(it));
+          mark(it);
+          items.push(it); tr._items.push(it);
+        }else{
+          td.className = 'ro';
+          td.textContent = cell ? cell.value : '';
+        }
+        tr.appendChild(td);
+      });
+      frag.appendChild(tr);
+    });
+    rowsEl.appendChild(frag);
+    result.classList.add('show');
+    setView('all');
+    showMsg('info', '시트 <b>' + esc(ctx.sheetName) + '</b> · ' + rowsEl.children.length +
+      '행. 수정 후 <b>검사</b>를 누르면 조건에 맞지 않는 행만 보입니다.');
   }
 
-  function render(checked){
-    rowsEl.innerHTML = '';
-    const head = '시트 <b>' + esc(ctx.sheetName) + '</b> · 검사한 칸 ' + checked + '개 · ';
-    if(!issues.length){
-      result.classList.remove('show');
-      showMsg('ok', head + '<b>오류 없음.</b>');
-      return;
-    }
-    showMsg('err', head + '오류 <b>' + issues.length + '건</b>. 수정 값을 확인한 뒤 다운로드하세요.');
-    issues.forEach(it => {
-      const tr = document.createElement('tr');
-      tr.innerHTML =
-        '<td class="num">' + it.cell.ref + '</td>' +
-        '<td class="bad">' + esc(it.orig) + '<span class="why">' + it.bad.map(b => esc(b.why)).join(', ') +
-          ' (' + len(it.orig) + '자)</span></td>' +
-        '<td><input type="text"><span class="cnt"></span></td>';
-      const input = tr.querySelector('input'), cnt = tr.querySelector('.cnt');
-      input.value = it.fix;
-      const upd = () => {
-        const bad = validate(it.rule, input.value);
-        input.classList.toggle('invalid', bad.length > 0);
-        cnt.className = 'cnt' + (bad.length ? ' over' : '');
-        cnt.textContent = len(input.value) + '자' + (bad.length ? ' · ' + bad.map(b => b.why).join(', ') : '');
-      };
-      input.addEventListener('input', upd); upd();
-      it.input = input;
-      rowsEl.appendChild(tr);
-    });
-    result.classList.add('show');
+  function mark(it){
+    const bad = validate(it.rule, it.input.value);
+    it.input.classList.toggle('invalid', bad.length > 0);
+    it.cnt.className = 'cnt' + (bad.length ? ' over' : '');
+    it.cnt.textContent = len(it.input.value) + '자' + (bad.length ? ' · ' + bad.map(b => b.why).join(', ') : '');
+    return bad.length > 0;
   }
+  const failing = () => items.filter(it => validate(it.rule, it.input.value).length);
+
+  function setView(mode){
+    checkBtn.classList.toggle('on', mode === 'fail');
+    allBtn.classList.toggle('on', mode === 'all');
+    Array.from(rowsEl.children).forEach(tr => {
+      tr.classList.toggle('hide', mode === 'fail' && !tr._items.some(it => validate(it.rule, it.input.value).length));
+    });
+    const shown = Array.from(rowsEl.children).filter(tr => !tr.classList.contains('hide')).length;
+    viewLabel.textContent = (mode === 'fail' ? '실패 ' : '전체 ') + shown + '행';
+  }
+
+  checkBtn.addEventListener('click', () => {
+    if(!ctx) return;
+    const bad = failing();
+    const badRows = new Set(bad.map(it => it.tr)).size;
+    setView('fail');
+    if(bad.length) showMsg('err', '조건에 맞지 않는 칸 <b>' + bad.length + '개</b>(' + badRows + '행). 고친 뒤 다시 검사하세요.');
+    else showMsg('ok', '<b>오류 없음.</b> 다운로드하면 됩니다.');
+  });
+  allBtn.addEventListener('click', () => { if(ctx) setView('all'); });
+  fixBtn.addEventListener('click', () => {
+    if(!ctx) return;
+    const bad = failing();
+    bad.forEach(it => { it.input.value = autoFix(it.rule, it.input.value); mark(it); });
+    showMsg(bad.length ? 'ok' : 'info', bad.length ? '<b>' + bad.length + '칸</b> 자동 수정했습니다. 확인 후 다운로드하세요.' : '자동 수정할 칸이 없습니다.');
+  });
 
   // ── 저장 ────────────────────────────────────────────────
   // 원본 바이트를 최대한 유지: 고친 칸과 공유 문자열 목록만 바꾼다.
@@ -411,9 +483,9 @@
 
   dlBtn.addEventListener('click', () => {
     if(!ctx) return;
-    const remain = issues.filter(it => validate(it.rule, it.input.value).length).length;
+    const remain = failing().length;
     if(remain && !confirm('아직 조건에 맞지 않는 칸이 ' + remain + '개 있습니다. 그래도 저장할까요?')) return;
-    const todo = issues.filter(it => it.input.value !== it.orig);
+    const todo = items.filter(it => it.input.value !== it.orig);
     if(!todo.length){ showMsg('info', '바뀐 값이 없어 저장하지 않았습니다.'); return; }
     try{
       if(ctx.kind === 'xls') save(saveXls(todo), 'application/vnd.ms-excel', todo.length);

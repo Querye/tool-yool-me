@@ -150,10 +150,10 @@
 
     <div class="drop" id="drop">
       <div class="big">엑셀 파일을 끌어다 놓기</div>
-      <div class="sub">또는 눌러서 선택 · .xlsx 지원</div>
+      <div class="sub">또는 눌러서 선택 · .xls .xlsx 지원</div>
       <div class="file" id="fileName"></div>
     </div>
-    <input type="file" id="fileInput" accept=".xlsx">
+    <input type="file" id="fileInput" accept=".xls,.xlsx">
 
     <div class="opts">
       <label><input type="checkbox" id="hasHeader" checked> 1행은 제목(검사 제외)</label>
@@ -173,7 +173,8 @@
 
     <div class="note">
       첫 번째 시트를 검사합니다. 틀린 칸은 <b>자동 수정안</b>이 채워지며, 직접 고칠 수 있습니다.
-      다운로드하면 수정 값만 바뀌고 나머지 서식·내용은 그대로 유지됩니다.<br><br>
+      다운로드하면 원본과 같은 형식(.xls/.xlsx)으로 저장되며 수정 값만 바뀝니다.
+      .xlsx는 서식이 그대로 유지되고, .xls는 값은 유지되나 일부 서식(글꼴·테두리 등)이 빠질 수 있습니다.<br><br>
       모든 처리는 <b>브라우저 안에서만</b> 이루어집니다. 파일은 서버로 전송되지 않습니다.<br>
       <b>tool.yool.me</b> · 공무원 업무 도구 · <a href="/feedback/?tool=green-mail" style="color:var(--amber)">건의하기</a>
     </div>
@@ -239,12 +240,13 @@
 
   async function load(f){
     result.classList.remove('show');
-    if(!/\.xlsx$/i.test(f.name)){
+    if(!/\.xlsx?$/i.test(f.name)){
       ctx = null;
-      showMsg('err', '.xlsx 파일만 지원합니다. .xls 파일은 엑셀에서 "다른 이름으로 저장 → Excel 통합 문서(.xlsx)"로 바꿔 주세요.');
+      showMsg('err', '.xls 또는 .xlsx 파일만 지원합니다.');
       return;
     }
     fileName.textContent = f.name;
+    if(/\.xls$/i.test(f.name)) return loadXls(f);
     try{
       const files = fflate.unzipSync(new Uint8Array(await f.arrayBuffer()));
       const wb = xml(dec.decode(files['xl/workbook.xml']));
@@ -267,8 +269,42 @@
       const raw = dec.decode(files[sheetPath]);
       const doc = xml(raw);
       if(doc.getElementsByTagName('parsererror').length) throw new Error('시트 XML을 읽을 수 없습니다.');
-      ctx = { file:f, files, sheetPath, doc, decl: /^\s*<\?xml/.test(raw),
+      ctx = { kind:'xlsx', file:f, files, sheetPath, doc, decl: /^\s*<\?xml/.test(raw),
               sheetName: sheet.getAttribute('name'), cells: readCells(doc, shared) };
+      check();
+    }catch(err){
+      ctx = null;
+      showMsg('err', '파일을 읽지 못했습니다: ' + esc(err.message || err));
+    }
+  }
+
+  // .xls: SheetJS로 읽고 .xls로 다시 저장
+  let sjPromise = null;
+  function loadSheetJS(){
+    if(window.XLSX) return Promise.resolve();
+    return sjPromise || (sjPromise = new Promise((ok, no) => {
+      const s = document.createElement('script');
+      s.src = 'xlsx.full.min.js';
+      s.onload = ok; s.onerror = () => { sjPromise = null; no(new Error('xls 처리 모듈을 불러오지 못했습니다.')); };
+      document.head.appendChild(s);
+    }));
+  }
+  async function loadXls(f){
+    try{
+      showMsg('info', '읽는 중…');
+      await loadSheetJS();
+      const wb = XLSX.read(new Uint8Array(await f.arrayBuffer()), { type:'array', cellStyles:true });
+      const name = wb.SheetNames[0];
+      const ws = wb.Sheets[name];
+      const cells = [];
+      Object.keys(ws).filter(k => k[0] !== '!').forEach(ref => {
+        const c = ws[ref];
+        const m = ref.match(/^([A-Z]+)(\d+)$/);
+        if(!m || c.v == null) return;
+        const v = c.t === 's' ? String(c.v) : (c.w != null ? c.w : String(c.v));
+        cells.push({ ref, col:m[1], row:parseInt(m[2],10), value:v });
+      });
+      ctx = { kind:'xls', file:f, wb, ws, sheetName:name, cells };
       check();
     }catch(err){
       ctx = null;
@@ -383,6 +419,7 @@
     if(!ctx) return;
     const remain = issues.filter(it => validate(it.rule, it.input.value).length).length;
     if(remain && !confirm('아직 조건에 맞지 않는 칸이 ' + remain + '개 있습니다. 그래도 저장할까요?')) return;
+    if(ctx.kind === 'xls') return saveXls();
     // 원본 DOM을 건드리지 않도록 복제본에 적용
     const doc = ctx.doc.cloneNode(true);
     const map = new Map();
@@ -399,14 +436,35 @@
     const files = Object.assign({}, ctx.files);
     files[ctx.sheetPath] = new TextEncoder().encode(out);
     const data = fflate.zipSync(files, { level: 6 });
-    const name = ctx.file.name.replace(/\.xlsx$/i, '_수정.xlsx');
+    save(data, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', changed);
+  });
+
+  function saveXls(){
+    let changed = 0;
+    issues.forEach(it => {
+      const old = ctx.ws[it.cell.ref];
+      const prev = old ? Object.assign({}, old) : null;
+      it.prev = prev;
+      if(it.input.value === it.orig) return;
+      ctx.ws[it.cell.ref] = Object.assign({}, old, { t:'s', v:it.input.value, w:it.input.value });
+      delete ctx.ws[it.cell.ref].f;
+      changed++;
+    });
+    const data = XLSX.write(ctx.wb, { bookType:'xls', type:'array', cellStyles:true });
+    // 원본 상태로 되돌려 재저장·재검사가 원본 기준이 되도록 함
+    issues.forEach(it => { if(it.prev) ctx.ws[it.cell.ref] = it.prev; });
+    save(data, 'application/vnd.ms-excel', changed);
+  }
+
+  function save(data, type, changed){
+    const name = ctx.file.name.replace(/\.(xlsx?)$/i, '_수정.$1');
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([data], {type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
+    a.href = URL.createObjectURL(new Blob([data], { type }));
     a.download = name;
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
     showMsg('ok', '<b>' + changed + '칸</b> 수정해 <b>' + esc(name) + '</b> 로 저장했습니다.');
-  });
+  }
 })();
 </script>
 </body>

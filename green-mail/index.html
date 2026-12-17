@@ -125,6 +125,8 @@
   td.ro{color:var(--dim);white-space:nowrap}
   td.edit{min-width:180px}
   tr.hide{display:none}
+  td.ro.gone{text-decoration:line-through;opacity:.45}
+  .rules .how{color:var(--dim)}
   .result.show{display:block}
   table{width:100%;border-collapse:collapse;font-size:12px;background:#f0ece0}
   th,td{border:1px solid #9a9689;padding:5px 7px;text-align:left;vertical-align:top}
@@ -196,10 +198,10 @@
     </div>
 
     <div class="note">
-      첫 번째 시트를 불러와 전체 목록을 보여줍니다. A~D열의 값이 있는 칸은 직접 고칠 수 있고,
-      <b>검사</b>는 실패한 행만, <b>자동 수정</b>은 실패한 칸을 조건에 맞게 자릅니다.
-      다운로드하면 원본과 같은 형식(.xls/.xlsx)으로 저장되며 수정 값만 바뀝니다.
-      서식·내용은 그대로 유지됩니다.<br><br>
+      첫 번째 시트를 불러와 전체 목록을 보여줍니다. 결과 양식은 <b>A 이름 · B 우편번호 · C 주소 · D 상세주소</b>이며
+      A~D열은 직접 고칠 수 있습니다. <b>검사</b>는 실패한 행만 보여주고, <b>자동 수정</b>은 이름을 자르고 주소를 나누며
+      E열 이후 내용을 D열에 합칩니다. 저장하면 E열 이후 열은 삭제됩니다.
+      다운로드하면 원본과 같은 형식(.xls/.xlsx)으로 저장되며, 바뀐 칸과 지운 열 외의 서식·내용은 그대로 유지됩니다.<br><br>
       모든 처리는 <b>브라우저 안에서만</b> 이루어집니다. 파일은 서버로 전송되지 않습니다.<br>
       <b>tool.yool.me</b> · 공무원 업무 도구 · <a href="/feedback/?tool=green-mail" style="color:var(--amber)">건의하기</a>
     </div>
@@ -212,19 +214,11 @@
 (function(){
   "use strict";
 
-  // ── 검사 규칙 ────────────────────────────────────────────
-  // col: 열 문자, label: 항목명
-  // checks: [{why: 오류 설명, ok: v => 통과 여부, fix: v => 자동 수정값}]
+  // ── 양식·조건 ───────────────────────────────────────────
+  // 최종 양식: A 이름 | B 우편번호 | C 주소 | D 상세주소 (제목과 상관없이 열 순서)
+  const LABELS = ['이름', '우편번호', '주소', '상세주소'];
+  const LIMIT_NAME = 15, LIMIT_DETAIL = 15;
   const len = v => Array.from(v).length;
-  const RULES = [
-    { col:'A', label:'이름', checks:[
-      { desc:'15자 이하', why:'15자 초과', ok: v => len(v) <= 15,
-        fix: v => Array.from(v).slice(0,15).join('').trimEnd() },
-    ]},
-  ];
-
-  // 직접 고칠 수 있는 열 (조건이 없는 열은 검사 없이 수정만)
-  const EDIT_COLS = ['A','B','C','D'];
 
   const $ = id => document.getElementById(id);
   const drop=$('drop'), fileInput=$('fileInput'), fileName=$('fileName'),
@@ -232,12 +226,14 @@
         checkBtn=$('checkBtn'), allBtn=$('allBtn'), fixBtn=$('fixBtn'), viewLabel=$('viewLabel'),
         hasHeader=$('hasHeader'), rulesBox=$('rulesBox');
 
-  rulesBox.innerHTML = '<b>검사 조건</b>' + RULES.map(r =>
-    r.col + '열(' + esc(r.label) + '): ' + r.checks.map(c => esc(c.desc)).join(', ')
-  ).join('<br>');
+  rulesBox.innerHTML = '<b>검사 조건</b>' +
+    'A열 이름: ' + LIMIT_NAME + '자 이하 <span class="how">자동 수정: ' + LIMIT_NAME + '자로 자름</span><br>' +
+    'C열 주소: 도로명(…로·길) 또는 읍·면·동(리)까지 <span class="how">자동 수정: 뒤쪽을 D열 앞으로</span><br>' +
+    'D열 상세주소: ' + LIMIT_DETAIL + '자 이하 <span class="how">직접 수정</span><br>' +
+    'E열 이후: D열에 합친 뒤 열 삭제 <span class="how">자동 수정: C·D에 이미 있거나 겹치는 내용은 생략</span>';
 
   let ctx = null;      // {file, files, sheetPath, doc, cells}
-  let items = [];      // 수정 가능한 칸 [{cell, rule, orig, input, tr}]
+  let rows = [];       // [{rn, tr, it:[A,B,C,D 칸], extras:[E열 이후], merged}]
 
   function esc(s){ return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
   function showMsg(type, html){ msg.className='msg show '+type; msg.innerHTML=html; }
@@ -253,7 +249,7 @@
   fileInput.addEventListener('change', e=>{ if(e.target.files.length) load(e.target.files[0]); fileInput.value=''; });
   hasHeader.addEventListener('change', ()=>{
     if(!ctx) return;
-    if(items.some(it => it.input.value !== it.orig) && !confirm('수정한 내용이 초기화됩니다. 계속할까요?')){
+    if(rows.some(r => r.merged || r.it.some(it => it.input.value !== it.orig)) && !confirm('수정한 내용이 초기화됩니다. 계속할까요?')){
       hasHeader.checked = !hasHeader.checked; return;
     }
     renderList();
@@ -379,186 +375,291 @@
     return out;
   }
 
-  // ── 검사 ────────────────────────────────────────────────
-  function validate(rule, v){
-    return rule.checks.filter(ch => !ch.ok(v));
-  }
-  function autoFix(rule, v){
-    for(let i=0; i<5; i++){
-      const bad = validate(rule, v);
-      if(!bad.length) break;
-      bad.forEach(ch => { v = ch.fix(v); });
+  // ── 주소 나누기 ─────────────────────────────────────────
+  // 주소는 도로명(…로, …길) 또는 읍·면·동(리)까지. 그 뒤는 상세주소.
+  const ROAD = /^[가-힣][가-힣A-Za-z0-9.·]*(로|길)$/;
+  const ROADNUM = /^\d+(번)?길$/;            // "테헤란로 7길"처럼 띄어 쓴 길
+  const AREA = /^[가-힣]+\d*(읍|면|동)$|^[가-힣]+\d+가$/;
+  const RI = /^[가-힣]+\d*리$/;
+  const norm = s => String(s).replace(/\s+/g, ' ').trim();
+  function splitAddr(s){
+    const t = norm(s).split(' ').filter(Boolean);
+    for(let i = 1; i < t.length; i++){
+      let e = -1;
+      if(ROAD.test(t[i])){ e = i; if(t[e+1] && ROADNUM.test(t[e+1])) e++; }
+      else if(AREA.test(t[i])){ e = i; if(/(읍|면)$/.test(t[i]) && t[e+1] && RI.test(t[e+1])) e++; }
+      if(e >= 0) return { addr: t.slice(0, e+1).join(' '), rest: t.slice(e+1).join(' ') };
     }
-    return v;
+    return null;
+  }
+  // needle이 hay 안에 띄어쓰기 단위로 그대로 들어 있는지
+  const hasTok = (hay, needle) => {
+    const n = norm(needle); return n !== '' && (' ' + norm(hay) + ' ').includes(' ' + n + ' ');
+  };
+
+  // ── 검사 ────────────────────────────────────────────────
+  // 칸별 검사: 통과하면 '', 아니면 이유
+  function itemBad(it){
+    const v = it.input.value;
+    if(it.col === 0 && len(v) > LIMIT_NAME) return LIMIT_NAME + '자 초과';
+    if(it.col === 2 && norm(v)){
+      const sp = splitAddr(v);
+      if(!sp) return '도로명·읍면동 없음';
+      if(sp.rest) return '뒤쪽은 상세주소로';
+    }
+    if(it.col === 3 && len(v) > LIMIT_DETAIL) return LIMIT_DETAIL + '자 초과';
+    return '';
+  }
+  const extrasLeft = r => !r.merged && r.extras.some(x => norm(x.value));
+  const rowBad = r => r.it.some(it => itemBad(it)) || extrasLeft(r);
+
+  // 행 자동 수정값: C는 도로명·읍면동까지, D는 [C 뒤쪽, D, E~] 재구성
+  function composeRow(r){
+    let C = r.it[2].input.value, D = r.it[3].input.value;
+    const pieces = [];
+    const sp = splitAddr(C);
+    if(sp && sp.rest){ C = sp.addr; pieces.push(sp.rest); }
+    if(norm(D)) pieces.push(norm(D));
+    if(!r.merged) r.extras.forEach(x => {
+      const v = norm(x.value);
+      if(!v || hasTok(C, v) || hasTok(pieces.join(' '), v)) return;   // 이미 있음
+      const idx = pieces.findIndex(p => hasTok(v, p));                  // v가 기존 조각을 포함
+      if(idx < 0){ pieces.push(v); return; }
+      pieces[idx] = v;
+      for(let k = pieces.length - 1; k > idx; k--) if(hasTok(v, pieces[k])) pieces.splice(k, 1);
+    });
+    return { C, D: pieces.join(' ') };
   }
 
   // ── 전체 목록 ───────────────────────────────────────────
-  function ruleOf(col){
-    return RULES.find(r => r.col === col) || (EDIT_COLS.includes(col) ? { col, label:'', checks:[] } : null);
-  }
   const isNum = v => /^-?\d+(\.\d+)?$/.test(v);
-  // 원래 숫자 칸이고 새 값도 숫자면 숫자로 저장
-  const asNum = it => { const v = it.input.value.trim(); return it.cell.num && isNum(v) && !/^-?0\d/.test(v); };
+  // 원래 숫자 칸이고 새 값도 숫자면 숫자로 저장 (0으로 시작하면 글자)
+  const asNum = (cell, v) => { v = v.trim(); return !!(cell && cell.num) && isNum(v) && !/^-?0\d/.test(v); };
 
   function renderList(){
     const skipRow = hasHeader.checked ? 1 : 0;
-    const byRow = new Map(), colSet = new Set(RULES.map(r => r.col));
+    const byRow = new Map();
+    let maxCol = 3;
     ctx.cells.forEach(c => {
       if(!byRow.has(c.row)) byRow.set(c.row, new Map());
       byRow.get(c.row).set(c.col, c);
-      if(c.value !== '') colSet.add(c.col);
+      if(c.value !== '') maxCol = Math.max(maxCol, colIndex(c.col));
     });
-    EDIT_COLS.forEach(c => colSet.add(c));
-    const cols = Array.from(colSet).sort((a,b) => colIndex(a) - colIndex(b));
+    const cols = []; for(let i = 0; i <= maxCol; i++) cols.push(colName(i));
     const hdr = skipRow ? (byRow.get(1) || new Map()) : new Map();
-    theadEl.innerHTML = '<tr><th>행</th>' + cols.map(c => {
-      const h = hdr.get(c), r = ruleOf(c);
-      return '<th>' + c + (h && h.value ? ' ' + esc(h.value) : (r ? ' ' + esc(r.label) : '')) + '</th>';
+    theadEl.innerHTML = '<tr><th>행</th>' + cols.map((c, i) => {
+      const h = hdr.get(c);
+      const label = i < 4 ? LABELS[i] + (h && h.value && h.value !== LABELS[i] ? ' (' + h.value + ')' : '')
+                          : (h && h.value ? h.value : '') + ' → D';
+      return '<th>' + c + ' ' + esc(label) + '</th>';
     }).join('') + '</tr>';
     rowsEl.innerHTML = '';
-    items = [];
+    rows = [];
     const rowNums = Array.from(byRow.keys()).filter(r => r > skipRow).sort((a,b) => a-b);
     const frag = document.createDocumentFragment();
     rowNums.forEach(rn => {
       const row = byRow.get(rn);
       if(!Array.from(row.values()).some(c => c.value !== '')) return;
       const tr = document.createElement('tr');
+      const r = { rn, tr, it:[], extras:[], merged:false };
       const td0 = document.createElement('td'); td0.className = 'num'; td0.textContent = rn; tr.appendChild(td0);
-      tr._items = [];
-      cols.forEach(col => {
-        const td = document.createElement('td'), cell = row.get(col), rule = ruleOf(col);
-        if(rule && cell && cell.value !== ''){
+      cols.forEach((col, ci) => {
+        const td = document.createElement('td'), cell = row.get(col);
+        if(ci < 4){
           td.className = 'edit';
           td.innerHTML = '<input type="text"><span class="cnt"></span>';
-          const it = { cell, rule, orig:cell.value, input:td.querySelector('input'), cnt:td.querySelector('.cnt'), tr };
-          it.input.value = cell.value;
+          const it = { r, col:ci, cell: cell || null, orig: cell ? cell.value : '',
+                       input: td.querySelector('input'), cnt: td.querySelector('.cnt') };
+          it.input.value = it.orig;
           it.input.addEventListener('input', () => mark(it));
-          mark(it);
-          items.push(it); tr._items.push(it);
+          r.it.push(it);
         }else{
           td.className = 'ro';
           td.textContent = cell ? cell.value : '';
+          if(cell && cell.value !== '') r.extras.push({ value: cell.value, td });
         }
         tr.appendChild(td);
       });
+      r.it.forEach(mark);
+      rows.push(r);
       frag.appendChild(tr);
     });
     rowsEl.appendChild(frag);
     result.classList.add('show');
     setView('all');
-    showMsg('info', '시트 <b>' + esc(ctx.sheetName) + '</b> · ' + rowsEl.children.length +
-      '행. 수정 후 <b>검사</b>를 누르면 조건에 맞지 않는 행만 보입니다.');
+    showMsg('info', '시트 <b>' + esc(ctx.sheetName) + '</b> · ' + rows.length +
+      '행. 수정 후 <b>검사</b>를 누르면 조건에 맞지 않는 행만 보입니다.' +
+      (maxCol > 3 ? '<br>' + colName(4) + '열 이후 내용은 <b>자동 수정</b> 때 D열에 합쳐지고, 저장 시 열이 삭제됩니다.' : ''));
   }
 
   function mark(it){
-    const bad = validate(it.rule, it.input.value);
-    it.input.classList.toggle('invalid', bad.length > 0);
-    it.cnt.className = 'cnt' + (bad.length ? ' over' : '');
-    it.cnt.textContent = len(it.input.value) + '자' + (bad.length ? ' · ' + bad.map(b => b.why).join(', ') : '');
-    return bad.length > 0;
+    const why = itemBad(it);
+    it.input.classList.toggle('invalid', !!why);
+    it.cnt.className = 'cnt' + (why ? ' over' : '');
+    it.cnt.textContent = (it.col === 0 || it.col === 3 ? len(it.input.value) + '자' : '') +
+      (why ? (it.col === 0 || it.col === 3 ? ' · ' : '') + why : '');
   }
-  const failing = () => items.filter(it => validate(it.rule, it.input.value).length);
 
   function setView(mode){
     checkBtn.classList.toggle('on', mode === 'fail');
     allBtn.classList.toggle('on', mode === 'all');
-    Array.from(rowsEl.children).forEach(tr => {
-      tr.classList.toggle('hide', mode === 'fail' && !tr._items.some(it => validate(it.rule, it.input.value).length));
+    let shown = 0;
+    rows.forEach(r => {
+      const hide = mode === 'fail' && !rowBad(r);
+      r.tr.classList.toggle('hide', hide);
+      if(!hide) shown++;
     });
-    const shown = Array.from(rowsEl.children).filter(tr => !tr.classList.contains('hide')).length;
     viewLabel.textContent = (mode === 'fail' ? '실패 ' : '전체 ') + shown + '행';
   }
 
-  checkBtn.addEventListener('click', () => {
-    if(!ctx) return;
-    const bad = failing();
-    const badRows = new Set(bad.map(it => it.tr)).size;
+  function report(prefix){
+    const bad = rows.filter(rowBad);
+    const ex = rows.filter(extrasLeft).length;
     setView('fail');
-    if(bad.length) showMsg('err', '조건에 맞지 않는 칸 <b>' + bad.length + '개</b>(' + badRows + '행). 고친 뒤 다시 검사하세요.');
-    else showMsg('ok', '<b>오류 없음.</b> 다운로드하면 됩니다.');
-  });
+    if(!bad.length){ showMsg('ok', prefix + '<b>오류 없음.</b> 다운로드하면 됩니다.'); return; }
+    showMsg('err', prefix + '조건에 맞지 않는 행 <b>' + bad.length + '행</b>.' +
+      (ex ? ' (' + colName(4) + '열 이후 미반영 ' + ex + '행)' : '') +
+      ' 자동 수정하거나 직접 고친 뒤 다시 검사하세요.');
+  }
+
+  checkBtn.addEventListener('click', () => { if(ctx) report(''); });
   allBtn.addEventListener('click', () => { if(ctx) setView('all'); });
   fixBtn.addEventListener('click', () => {
     if(!ctx) return;
-    const bad = failing();
-    bad.forEach(it => { it.input.value = autoFix(it.rule, it.input.value); mark(it); });
-    showMsg(bad.length ? 'ok' : 'info', bad.length ? '<b>' + bad.length + '칸</b> 자동 수정했습니다. 확인 후 다운로드하세요.' : '자동 수정할 칸이 없습니다.');
+    let changed = 0;
+    rows.forEach(r => {
+      const before = r.it.map(it => it.input.value).join('\u0000');
+      const A = r.it[0];
+      if(len(A.input.value) > LIMIT_NAME) A.input.value = Array.from(A.input.value).slice(0, LIMIT_NAME).join('').trimEnd();
+      const { C, D } = composeRow(r);
+      r.it[2].input.value = C; r.it[3].input.value = D;
+      if(r.extras.length && !r.merged){ r.merged = true; r.extras.forEach(x => x.td.classList.add('gone')); }
+      r.it.forEach(mark);
+      if(r.it.map(it => it.input.value).join('\u0000') !== before) changed++;
+    });
+    report('<b>' + changed + '행</b> 자동 수정. ');
   });
 
   // ── 저장 ────────────────────────────────────────────────
-  // 원본 바이트를 최대한 유지: 고친 칸과 공유 문자열 목록만 바꾼다.
   const xmlEsc = v => v.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
   const enc = new TextEncoder();
+  const KEEP = 4;   // A~D만 남김
 
   dlBtn.addEventListener('click', () => {
     if(!ctx) return;
-    const remain = failing().length;
-    if(remain && !confirm('아직 조건에 맞지 않는 칸이 ' + remain + '개 있습니다. 그래도 저장할까요?')) return;
-    const todo = items.filter(it => it.input.value !== it.orig);
-    if(!todo.length){ showMsg('info', '바뀐 값이 없어 저장하지 않았습니다.'); return; }
+    const bad = rows.filter(rowBad).length, ex = rows.filter(extrasLeft).length;
+    if(bad && !confirm('조건에 맞지 않는 행이 ' + bad + '행 있습니다.' +
+       (ex ? '\n' + colName(4) + '열 이후 내용이 D열에 합쳐지지 않은 행 ' + ex + '행은 그 내용이 삭제됩니다.' : '') +
+       '\n그래도 저장할까요?')) return;
+    // 바뀐 칸: {row(1부터), col(0~3), value, cell}
+    const edits = [];
+    rows.forEach(r => r.it.forEach(it => {
+      const v = it.input.value;
+      if(it.cell ? v !== it.orig : v !== '') edits.push({ row: r.rn, col: it.col, value: v, cell: it.cell, num: asNum(it.cell, v) });
+    }));
     try{
-      if(ctx.kind === 'xls') save(saveXls(todo), 'application/vnd.ms-excel', todo.length);
-      else save(saveXlsx(todo), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', todo.length);
+      const res = ctx.kind === 'xls' ? saveXls(edits) : saveXlsx(edits);
+      save(res.data, ctx.kind === 'xls' ? 'application/vnd.ms-excel'
+                    : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', edits.length, res.removed);
     }catch(err){
-      showMsg('err', '저장하지 못했습니다: ' + esc(err.message || err)); console.error(err.stack);
+      showMsg('err', '저장하지 못했습니다: ' + esc(err.message || err)); console.error(err);
     }
   });
 
-  function saveXlsx(todo){
+  function saveXlsx(edits){
     const files = Object.assign({}, ctx.files);
-    // 1) 공유 문자열 추가
+    // 1) 공유 문자열 준비
     let ssPath = ctx.ssPath, ssXml;
     if(ssPath){
       ssXml = dec.decode(files[ssPath]);
     }else{
       ssPath = 'xl/sharedStrings.xml';
       ssXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="0" uniqueCount="0"></sst>';
-      const ct = dec.decode(files['[Content_Types].xml']).replace(/<\/Types>\s*$/,
-        '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>');
-      files['[Content_Types].xml'] = enc.encode(ct);
-      const rp = 'xl/_rels/workbook.xml.rels';
-      const rels = dec.decode(files[rp]).replace(/<\/Relationships>\s*$/,
-        '<Relationship Id="rIdGM1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>');
-      files[rp] = enc.encode(rels);
     }
     const pfx = (ssXml.match(/<(\w+:)?sst\b/) || [,''])[1] || '';
     let idx = ctx.ssPath ? ctx.sharedCount : 0;
     const added = [];
-    // 2) 시트의 해당 칸을 공유 문자열 참조로 바꿈
-    let sheet = ctx.sheetRaw;
-    todo.forEach(it => {
-      const ref = it.cell.ref;
-      const re = new RegExp('<((?:\\w+:)?c)\\b([^>]*?\\br="' + ref + '"[^>]*?)(\\/>|>[\\s\\S]*?<\\/\\1>)');
-      const m = sheet.match(re);
-      if(!m) throw new Error(ref + ' 칸을 찾지 못했습니다.');
-      const tag = m[1], cp = tag.slice(0, tag.length - 1);
-      const attrs = m[2].replace(/\s+t="[^"]*"/, '').replace(/\s*\/$/, '');
-      if(asNum(it)){
-        sheet = sheet.replace(m[0], '<' + tag + attrs + '><' + cp + 'v>' + Number(it.input.value.trim()) + '</' + cp + 'v></' + tag + '>');
-        return;
+    const byRow = new Map();
+    edits.forEach(e => { if(!byRow.has(e.row)) byRow.set(e.row, []); byRow.get(e.row).push(e); });
+
+    // 2) 행마다: E열 이후 칸 삭제, 바뀐 칸 교체·추가
+    let removed = 0, hadFormula = false, rowNo = 0;
+    const cellRe = /<((?:\w+:)?c)\b([^>]*?)(\/>|>([\s\S]*?)<\/\1>)/g;
+    const sheet = ctx.sheetRaw.replace(/<((?:\w+:)?row)\b([^>]*?)(\/>|>([\s\S]*?)<\/\1>)/g, (whole, rtag, rattrs, tail, inner) => {
+      const rm = rattrs.match(/\br="(\d+)"/);
+      rowNo = rm ? +rm[1] : rowNo + 1;
+      if(inner == null) return whole;
+      const myEdits = byRow.get(rowNo) || [];
+      const cells = []; let ci = -1, touched = myEdits.length > 0;
+      inner.replace(cellRe, (cx, ctag, cattrs) => {
+        const ref = cattrs.match(/\br="([A-Z]+)\d+"/);
+        ci = ref ? colIndex(ref[1]) : ci + 1;
+        cells.push({ col: ci, xml: cx, tag: ctag, attrs: cattrs });
+        if(ci >= KEEP) touched = true;
+        return cx;
+      });
+      if(!touched) return whole;
+      const ctag = (cells[0] && cells[0].tag) || rtag.replace(/row$/, 'c');
+      const cp = ctag.slice(0, ctag.length - 1);
+      const sAttr = col => { const c = cells.find(x => x.col === col); const m = c && c.attrs.match(/\ss="\d+"/); return m ? m[0] : ''; };
+      let out = cells.filter(c => {
+        if(c.col < KEEP) return true;
+        removed++; if(/<(\w+:)?f[\s>]/.test(c.xml)) hadFormula = true;
+        return false;
+      });
+      myEdits.forEach(e => {
+        const cur = out.find(c => c.col === e.col);
+        const attrs = (cur ? cur.attrs.replace(/\s+t="[^"]*"/, '').replace(/\s*\/$/, '')
+                           : ' r="' + colName(e.col) + rowNo + '"' + (sAttr(e.col) || sAttr(2)));
+        let xmlc;
+        if(e.num) xmlc = '<' + ctag + attrs + '><' + cp + 'v>' + Number(e.value.trim()) + '</' + cp + 'v></' + ctag + '>';
+        else{
+          xmlc = '<' + ctag + attrs + ' t="s"><' + cp + 'v>' + idx++ + '</' + cp + 'v></' + ctag + '>';
+          added.push('<' + pfx + 'si><' + pfx + 't xml:space="preserve">' + xmlEsc(e.value) + '</' + pfx + 't></' + pfx + 'si>');
+        }
+        if(cur) cur.xml = xmlc; else out.push({ col: e.col, xml: xmlc });
+      });
+      out.sort((a, b) => a.col - b.col);
+      // 셀 밖의 다른 요소(드물게 extLst 등)는 그대로 뒤에 둠
+      const rest = inner.replace(cellRe, '');
+      return '<' + rtag + rattrs.replace(/\s+spans="[^"]*"/, '') + '>' + out.map(c => c.xml).join('') + rest + '</' + rtag + '>';
+    }).replace(/(<(?:\w+:)?dimension\b[^>]*\bref=")([A-Z]+)(\d+)(?::([A-Z]+)(\d+))?"/, (m, a, c1, r1, c2, r2) =>
+      c2 && colIndex(c2) >= KEEP ? a + c1 + r1 + ':' + colName(KEEP - 1) + r2 + '"' : m);
+
+    if(added.length){
+      if(!ctx.ssPath){
+        files['[Content_Types].xml'] = enc.encode(dec.decode(files['[Content_Types].xml']).replace(/<\/Types>\s*$/,
+          '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>'));
+        const rp = 'xl/_rels/workbook.xml.rels';
+        files[rp] = enc.encode(dec.decode(files[rp]).replace(/<\/Relationships>\s*$/,
+          '<Relationship Id="rIdGM1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>'));
       }
-      sheet = sheet.replace(m[0], '<' + tag + attrs + ' t="s"><' + cp + 'v>' + idx + '</' + cp + 'v></' + tag + '>');
-      added.push('<' + pfx + 'si><' + pfx + 't xml:space="preserve">' + xmlEsc(it.input.value) + '</' + pfx + 't></' + pfx + 'si>');
-      idx++;
-    });
-    ssXml = ssXml.replace(new RegExp('<\\/' + pfx + 'sst>\\s*$'), added.join('') + '</' + pfx + 'sst>');
-    ssXml = ssXml.replace(/(<(?:\w+:)?sst\b[^>]*?\buniqueCount=")(\d+)"/, (_, a, n) => a + (+n + added.length) + '"')
-                 .replace(/(<(?:\w+:)?sst\b[^>]*?\bcount=")(\d+)"/, (_, a, n) => a + (+n + added.length) + '"');
-    files[ssPath] = enc.encode(ssXml);
+      ssXml = ssXml.replace(new RegExp('<\\/' + pfx + 'sst>\\s*$'), added.join('') + '</' + pfx + 'sst>');
+      ssXml = ssXml.replace(/(<(?:\w+:)?sst\b[^>]*?\buniqueCount=")(\d+)"/, (_, a, n) => a + (+n + added.length) + '"')
+                   .replace(/(<(?:\w+:)?sst\b[^>]*?\bcount=")(\d+)"/, (_, a, n) => a + (+n + added.length) + '"');
+      files[ssPath] = enc.encode(ssXml);
+    }
+    // 지운 칸에 수식이 있었으면 계산 순서 파일 제거 (엑셀이 다시 만듦)
+    if(hadFormula && files['xl/calcChain.xml']){
+      delete files['xl/calcChain.xml'];
+      files['[Content_Types].xml'] = enc.encode(dec.decode(files['[Content_Types].xml']).replace(/<Override[^>]*calcChain[^>]*\/>/, ''));
+      const rp = 'xl/_rels/workbook.xml.rels';
+      files[rp] = enc.encode(dec.decode(files[rp]).replace(/<Relationship[^>]*calcChain[^>]*\/>/, ''));
+    }
     files[ctx.sheetPath] = enc.encode(sheet);
-    return fflate.zipSync(files, { level: 6 });
+    return { data: fflate.zipSync(files, { level: 6 }), removed };
   }
 
-  // .xls(BIFF8): 원본 파일에서 SST(공유 문자열)에 새 문자열을 덧붙이고
-  // 해당 칸(LABELSST)의 문자열 번호만 바꾼다. 다른 바이트는 그대로.
-  function saveXls(todo){
+  // .xls(BIFF8): 원본 파일에서 SST에 새 문자열을 덧붙이고,
+  // 바뀌는 행의 칸 레코드만 다시 써서 교체한다. 다른 바이트는 그대로.
+  function saveXls(edits){
     const CFB = XLSX.CFB;
     const cfb = CFB.read(ctx.bytes, { type:'array' });
     const ent = CFB.find(cfb, 'Workbook');
     if(!ent) throw new Error('지원하지 않는 xls 형식입니다(Excel 97 이후 형식만 가능).');
     const src = Uint8Array.from(ent.content);
     const dv = new DataView(src.buffer);
-    // 전역 영역 레코드 훑기
+    // 전역 영역
     let pos = 0, sstStart = -1, sstEnd = -1, sheets = [];
     while(pos + 4 <= src.length){
       const type = dv.getUint16(pos, true), size = dv.getUint16(pos + 2, true);
@@ -567,80 +668,79 @@
       if(type === 0x00FC){ sstStart = pos; sstEnd = pos + 4 + size; }
       else if(type === 0x003C && sstEnd === pos) sstEnd = pos + 4 + size;
       pos += 4 + size;
-      if(type === 0x000A) break; // EOF(전역)
+      if(type === 0x000A) break;
     }
     if(sstStart < 0) throw new Error('공유 문자열(SST)이 없는 xls입니다.');
 
-    // 첫 시트에서 고칠 칸의 레코드 찾기
-    const keyOf = it => (it.cell.row - 1) + ':' + colIndex(it.cell.col);
-    const loc = new Map();
+    // 첫 시트: 행별 칸 레코드 묶음(span)
+    const CELL = new Set([0x00FD, 0x027E, 0x0203, 0x0201, 0x0205, 0x0204, 0x00D6, 0x0006, 0x00BD, 0x00BE]);
+    const ATTACH = new Set([0x0207, 0x04BC, 0x0221, 0x0236]);   // STRING, SHRFMLA, ARRAY, TABLE
+    const spans = new Map(), rowRecs = [];
+    let dimAt = -1, last = null;
     for(let sp = dv.getUint32(sheets[0], true); sp + 4 <= src.length; ){
-      const type = dv.getUint16(sp, true), size = dv.getUint16(sp + 2, true);
-      const r = size >= 4 ? dv.getUint16(sp + 4, true) : -1, c = size >= 4 ? dv.getUint16(sp + 6, true) : -1;
-      if(type === 0x00FD || type === 0x027E || type === 0x0203) loc.set(r + ':' + c, { type, at: sp, size, row:r, col:c });
-      else if(type === 0x00BD){
-        const last = dv.getUint16(sp + 4 + size - 2, true);
-        const rec = { type, at: sp, size, row:r, first:c, last };
-        for(let k = c; k <= last; k++) loc.set(r + ':' + k, { type, at: sp, rec, k });
+      const type = dv.getUint16(sp, true), size = dv.getUint16(sp + 2, true), end = sp + 4 + size;
+      if(type === 0x0200) dimAt = sp;
+      else if(type === 0x0208) rowRecs.push(sp);
+      else if(CELL.has(type) && size >= 6){
+        const r = dv.getUint16(sp + 4, true), c = dv.getUint16(sp + 6, true);
+        let s = spans.get(r);
+        if(!s){ s = { start: sp, end: sp, units: [] }; spans.set(r, s); }
+        else if(s.end !== sp) throw new Error((r + 1) + '행의 칸 배치가 특이해 처리할 수 없습니다.');
+        const rec = { at: sp, end, type };
+        if(type === 0x00BD || type === 0x00BE){
+          const lastC = dv.getUint16(end - 2, true), w = type === 0x00BD ? 6 : 2;
+          rec.n = lastC - c + 1;
+          for(let k = 0; k < rec.n; k++){
+            const q = sp + 8 + k * w;
+            rec.units = (rec.units || 0) + 1;
+            s.units.push({ col: c + k, rec, xf: dv.getUint16(q, true), rk: type === 0x00BD ? dv.getInt32(q + 2, true) : null });
+          }
+        }else{
+          s.units.push({ col: c, rec, xf: dv.getUint16(sp + 8, true) });
+        }
+        s.end = end; last = s;
+      }else if(ATTACH.has(type) && last && last.end === sp){
+        last.units[last.units.length - 1].rec.end = end; last.end = end;
       }
-      sp += 4 + size;
+      sp = end;
       if(type === 0x000A) break;
     }
-    // 숫자를 RK 값으로 (불가하면 null)
-    const toRK = n => {
-      if(Number.isInteger(n) && n >= -(1 << 29) && n < (1 << 29)) return (n << 2) | 2;
-      const h = Math.round(n * 100);
-      if(Math.abs(h) < (1 << 29) && h / 100 === n) return (h << 2) | 3;
-      const b = new DataView(new ArrayBuffer(8)); b.setFloat64(0, n, true);
-      if(b.getUint32(0, true) === 0 && (b.getUint32(4, true) & 3) === 0) return b.getInt32(4, true);
-      return null;
-    };
-    // 칸마다 저장 방법 결정
-    const plan = todo.map(it => {
-      const l = loc.get(keyOf(it));
-      if(!l) throw new Error(it.cell.ref + ' 칸은 수식 등 고칠 수 없는 칸입니다.');
-      const num = asNum(it), n = Number(it.input.value.trim());
-      const rk = num ? toRK(n) : null;
-      if(l.type === 0x00BD) return { l, rk, str: rk == null, num: num ? n : null };
-      if(l.type === 0x027E) return rk != null ? { l, rk } : (num ? { l, dbl:n, resize:true } : { l, str:true });
-      if(l.type === 0x0203) return num ? { l, dbl:n } : { l, str:true };
-      return { l, str:true };
-    });
-    const strTodo = todo.filter((it, i) => plan[i].str);
 
-    // 새 문자열을 SST 뒤 CONTINUE 레코드로 덧붙임 (UTF-16LE, 레코드당 8224바이트 이하)
-    const recs = []; let cur = [];
-    const flush = () => { if(cur.length){ recs.push(cur); cur = []; } };
-    const strs = strTodo.map(it => {
-      const v = it.input.value, b = new Uint8Array(3 + v.length * 2);
+    // 바뀌는 행: 편집이 있거나 E열 이후 칸이 있는 행
+    const editsByRow = new Map();
+    edits.forEach(e => { const r = e.row - 1; if(!editsByRow.has(r)) editsByRow.set(r, []); editsByRow.get(r).push(e); });
+    const targets = new Set(editsByRow.keys());
+    spans.forEach((s, r) => { if(s.units.some(u => u.col >= KEEP)) targets.add(r); });
+    targets.forEach(r => { if(!spans.has(r)) throw new Error((r + 1) + '행을 찾지 못했습니다.'); });
+
+    // 새 문자열 → SST 뒤 CONTINUE 레코드
+    const strEdits = edits.filter(e => !e.num);
+    const recs = []; let cur = [], curLen = 0;
+    strEdits.forEach(e => {
+      const v = e.value, b = new Uint8Array(3 + v.length * 2);
       b[0] = v.length & 255; b[1] = v.length >> 8; b[2] = 1;
       for(let i=0; i<v.length; i++){ const c = v.charCodeAt(i); b[3+i*2] = c & 255; b[4+i*2] = c >> 8; }
-      return b;
-    });
-    let curLen = 0;
-    strs.forEach(b => {
       if(b.length > 8224) throw new Error('문자열이 너무 깁니다.');
-      if(curLen + b.length > 8224){ flush(); curLen = 0; }
+      if(curLen + b.length > 8224){ recs.push(cur); cur = []; curLen = 0; }
       cur.push(b); curLen += b.length;
     });
-    flush();
+    if(cur.length) recs.push(cur);
     const extra = recs.reduce((n, r) => n + 4 + r.reduce((m, b) => m + b.length, 0), 0);
     let out = new Uint8Array(src.length + extra);
     out.set(src.subarray(0, sstEnd), 0);
-    let o = sstEnd;
-    let odv = new DataView(out.buffer);
+    let o = sstEnd, odv = new DataView(out.buffer);
     recs.forEach(r => {
-      const len = r.reduce((m, b) => m + b.length, 0);
-      odv.setUint16(o, 0x003C, true); odv.setUint16(o + 2, len, true); o += 4;
+      const l = r.reduce((m, b) => m + b.length, 0);
+      odv.setUint16(o, 0x003C, true); odv.setUint16(o + 2, l, true); o += 4;
       r.forEach(b => { out.set(b, o); o += b.length; });
     });
     out.set(src.subarray(sstEnd), o);
-    const total = odv.getUint32(sstStart + 4, true), uniq = odv.getUint32(sstStart + 8, true);
-    odv.setUint32(sstStart + 4, total + strs.length, true);
-    odv.setUint32(sstStart + 8, uniq + strs.length, true);
+    const uniq = odv.getUint32(sstStart + 8, true);
+    odv.setUint32(sstStart + 4, odv.getUint32(sstStart + 4, true) + strEdits.length, true);
+    odv.setUint32(sstStart + 8, uniq + strEdits.length, true);
+    strEdits.forEach((e, i) => { e.isst = uniq + i; });
     const bsPos = sheets.map(p => p + (p >= sstEnd ? extra : 0));
     bsPos.forEach(q => odv.setUint32(q, odv.getUint32(q, true) + extra, true));
-    // 각 시트 INDEX 레코드의 절대 위치(ibXF, DBCELL 위치)도 SST가 늘어난 만큼 이동
     if(extra) bsPos.forEach(q => {
       for(let sp = odv.getUint32(q, true); sp + 4 <= out.length; ){
         const type = odv.getUint16(sp, true), size = odv.getUint16(sp + 2, true);
@@ -653,83 +753,60 @@
         if(type === 0x000A) break;
       }
     });
-    let si = 0;
-    plan.forEach(pl => { if(pl.str) pl.isst = uniq + si++; });
 
-    // 1) 크기가 같은 수정은 제자리에서
-    const jobs = [], mulrk = new Map();
-    plan.forEach(pl => {
-      const at = pl.l.at + extra, t = pl.l.type;
-      if(t === 0x00BD){
-        if(!mulrk.has(pl.l.rec)) mulrk.set(pl.l.rec, new Map());
-        mulrk.get(pl.l.rec).set(pl.l.k, pl);
-      }else if(pl.resize){                              // RK → NUMBER (18바이트)
-        const nb = new Uint8Array(18), d = new DataView(nb.buffer);
-        d.setUint16(0, 0x0203, true); d.setUint16(2, 14, true);
-        nb.set(out.subarray(at + 4, at + 10), 4); d.setFloat64(10, pl.dbl, true);
-        jobs.push({ at, oldLen: 4 + pl.l.size, nb });
-      }else if(pl.str && t === 0x0203){                 // NUMBER → LABELSST (14바이트)
-        const nb = new Uint8Array(14), d = new DataView(nb.buffer);
-        d.setUint16(0, 0x00FD, true); d.setUint16(2, 10, true);
-        nb.set(out.subarray(at + 4, at + 10), 4); d.setUint32(10, pl.isst, true);
-        jobs.push({ at, oldLen: 4 + pl.l.size, nb });
-      }else if(pl.str){                                 // LABELSST / RK → LABELSST (같은 크기)
-        odv.setUint16(at, 0x00FD, true);
-        odv.setUint32(at + 10, pl.isst, true);
-      }else if(pl.dbl != null){
-        odv.setFloat64(at + 10, pl.dbl, true);
-      }else{
-        odv.setInt32(at + 10, pl.rk, true);
-      }
-    });
-    // MULRK: 문자열이 섞이면 RK/MULRK/LABELSST 레코드로 나눔
-    mulrk.forEach((edits, rec) => {
-      const at = rec.at + extra;
-      const cellsK = [];
-      for(let k = rec.first; k <= rec.last; k++){
-        const p = at + 4 + 4 + (k - rec.first) * 6;
-        cellsK.push({ k, xf: odv.getUint16(p, true), rk: odv.getInt32(p + 2, true), pl: edits.get(k) });
-      }
-      if(![...edits.values()].some(pl => pl.str)){
-        cellsK.forEach((c, i) => { if(c.pl) odv.setInt32(at + 4 + 4 + i * 6 + 2, c.pl.rk, true); });
-        return;
-      }
-      const parts = []; let run = [];
-      const rkRec = list => {
-        if(list.length === 1){
-          const nb = new Uint8Array(14), d = new DataView(nb.buffer);
-          d.setUint16(0, 0x027E, true); d.setUint16(2, 10, true);
-          d.setUint16(4, rec.row, true); d.setUint16(6, list[0].k, true);
-          d.setUint16(8, list[0].xf, true); d.setInt32(10, list[0].rk, true);
-          return nb;
+    // 크기가 같은 값 보정: DIMENSIONS, ROW의 마지막 열
+    const insertedD = new Set();
+    editsByRow.forEach((list, r) => { if(list.some(e => e.col === 3) && !spans.get(r).units.some(u => u.col === 3)) insertedD.add(r); });
+    const capCol = (at, r) => {
+      const v = odv.getUint16(at, true);
+      let nv = Math.min(v, KEEP);
+      if((r == null ? insertedD.size : insertedD.has(r)) && nv < KEEP) nv = KEEP;
+      odv.setUint16(at, nv, true);
+    };
+    if(dimAt >= 0) capCol(dimAt + extra + 4 + 10, null);
+    rowRecs.forEach(at => { const r = odv.getUint16(at + extra + 4, true); capCol(at + extra + 4 + 4, r); });
+
+    // 행 다시 쓰기
+    let removed = 0;
+    const rec = (type, body) => {
+      const b = new Uint8Array(4 + body.length), d = new DataView(b.buffer);
+      d.setUint16(0, type, true); d.setUint16(2, body.length, true); b.set(body, 4); return b;
+    };
+    const head = (r, c, xf, n) => { const b = new Uint8Array(6 + n), d = new DataView(b.buffer);
+      d.setUint16(0, r, true); d.setUint16(2, c, true); d.setUint16(4, xf, true); return [b, d]; };
+    const jobs = [];
+    targets.forEach(r => {
+      const s = spans.get(r), myEdits = new Map((editsByRow.get(r) || []).map(e => [e.col, e]));
+      const keep = s.units.filter(u => u.col < KEEP);
+      removed += s.units.length - keep.length;
+      const xfOf = col => { const u = keep.find(x => x.col === col); return u ? u.xf : null; };
+      const cols = new Set(keep.map(u => u.col)); myEdits.forEach((e, c) => cols.add(c));
+      const parts = []; const doneRec = new Set();
+      [...cols].sort((a, b) => a - b).forEach(col => {
+        const e = myEdits.get(col), u = keep.find(x => x.col === col);
+        if(e){
+          const xf = xfOf(col) ?? xfOf(2) ?? 15;
+          if(e.num){ const [b, d] = head(r, col, xf, 8); d.setFloat64(6, Number(e.value.trim()), true); parts.push(rec(0x0203, b)); }
+          else{ const [b, d] = head(r, col, xf, 4); d.setUint32(6, e.isst, true); parts.push(rec(0x00FD, b)); }
+          return;
         }
-        const nb = new Uint8Array(4 + 6 + list.length * 6), d = new DataView(nb.buffer);
-        d.setUint16(0, 0x00BD, true); d.setUint16(2, nb.length - 4, true);
-        d.setUint16(4, rec.row, true); d.setUint16(6, list[0].k, true);
-        list.forEach((c, i) => { d.setUint16(8 + i*6, c.xf, true); d.setInt32(10 + i*6, c.rk, true); });
-        d.setUint16(nb.length - 2, list[list.length - 1].k, true);
-        return nb;
-      };
-      cellsK.forEach(c => {
-        if(c.pl && c.pl.str){
-          if(run.length){ parts.push(rkRec(run)); run = []; }
-          const nb = new Uint8Array(14), d = new DataView(nb.buffer);
-          d.setUint16(0, 0x00FD, true); d.setUint16(2, 10, true);
-          d.setUint16(4, rec.row, true); d.setUint16(6, c.k, true);
-          d.setUint16(8, c.xf, true); d.setUint32(10, c.pl.isst, true);
-          parts.push(nb);
-        }else{
-          if(c.pl) c.rk = c.pl.rk;
-          run.push(c);
+        const R = u.rec;
+        if(R.type !== 0x00BD && R.type !== 0x00BE){ parts.push(src.subarray(R.at, R.end)); return; }
+        // MULRK/MULBLANK: 모든 칸이 남고 바뀐 칸이 없으면 원본 그대로
+        const all = s.units.filter(x => x.rec === R);
+        if(all.every(x => x.col < KEEP && !myEdits.has(x.col))){
+          if(!doneRec.has(R)){ doneRec.add(R); parts.push(src.subarray(R.at, R.end)); }
+          return;
         }
+        if(R.type === 0x00BD){ const [b, d] = head(r, col, u.xf, 4); d.setInt32(6, u.rk, true); parts.push(rec(0x027E, b)); }
+        else{ const [b] = head(r, col, u.xf, 0); parts.push(rec(0x0201, b)); }
       });
-      if(run.length) parts.push(rkRec(run));
       const nb = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
       let q = 0; parts.forEach(p => { nb.set(p, q); q += p.length; });
-      jobs.push({ at, oldLen: 4 + rec.size, nb });
+      jobs.push({ at: s.start + extra, oldLen: s.end - s.start, nb });
     });
 
-    // 2) 크기가 바뀌는 수정: 뒤에서부터 적용하며 INDEX/DBCELL/BOUNDSHEET 위치 보정
+    // 크기가 바뀐 행: 뒤에서부터 적용하며 INDEX/DBCELL/BOUNDSHEET 위치 보정
     jobs.sort((a, b) => b.at - a.at).forEach(j => {
       const delta = j.nb.length - j.oldLen, P = j.at;
       const nbuf = new Uint8Array(out.length + delta);
@@ -742,11 +819,11 @@
         let fixedDb = false;
         for(let sp = d.getUint32(bsPos[0], true); sp + 4 <= nbuf.length; ){
           const type = d.getUint16(sp, true), size = d.getUint16(sp + 2, true);
-          if(type === 0x020B){                          // INDEX: DBCELL 절대 위치
+          if(type === 0x020B){
             for(let q = sp + 4 + 16; q + 4 <= sp + 4 + size; q += 4){
               const v = d.getUint32(q, true); if(v > P) d.setUint32(q, v + delta, true);
             }
-          }else if(type === 0x00D7 && !fixedDb && sp > P){ // 바뀐 칸이 속한 블록의 DBCELL
+          }else if(type === 0x00D7 && !fixedDb && sp > P){
             fixedDb = true;
             const oldDb = sp - delta, back = d.getUint32(sp + 4, true), blockStart = oldDb - back;
             if(blockStart <= P){
@@ -765,12 +842,13 @@
       out = nbuf;
     });
 
-    // 컨테이너는 원본 그대로 두고 Workbook 스트림만 교체
-    const direct = cfbReplaceStream(ctx.bytes, 'Workbook', out);
-    if(direct) return direct;
-    CFB.utils.cfb_del(cfb, '/Workbook');
-    CFB.utils.cfb_add(cfb, '/Workbook', out);
-    return CFB.write(cfb, { type:'array', fileType:'cfb' });
+    let data = cfbReplaceStream(ctx.bytes, 'Workbook', out);
+    if(!data){
+      CFB.utils.cfb_del(cfb, '/Workbook');
+      CFB.utils.cfb_add(cfb, '/Workbook', out);
+      data = CFB.write(cfb, { type:'array', fileType:'cfb' });
+    }
+    return { data, removed };
   }
 
   // OLE(CFB) 파일에서 일반 섹터에 저장된 스트림을 늘려 교체. 불가하면 null.
@@ -841,14 +919,15 @@
   }
   function colIndex(col){ return col.split('').reduce((a,ch) => a*26 + ch.charCodeAt(0)-64, 0) - 1; }
 
-  function save(data, type, changed){
+  function save(data, type, changed, removed){
     const name = ctx.file.name.replace(/\.(xlsx?)$/i, '_수정.$1');
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([data], { type }));
     a.download = name;
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-    showMsg('ok', '<b>' + changed + '칸</b> 수정해 <b>' + esc(name) + '</b> 로 저장했습니다.');
+    showMsg('ok', '<b>' + changed + '칸</b> 수정' + (removed ? ', E열 이후 <b>' + removed + '칸</b> 삭제' : '') +
+      '해 <b>' + esc(name) + '</b> 로 저장했습니다.');
   }
 })();
 </script>

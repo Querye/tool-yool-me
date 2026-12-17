@@ -21,7 +21,7 @@
    ===================================================================== */
 
 const KINDS = ['오류', '새 도구', '개선', '기타'];
-const TOOLS = ['', 'xlsx-unlock', 'xlsx-unprotect', 'hwpx-edit', 'other'];
+const TOOLS = ['', 'xlsx-unlock', 'xlsx-unprotect', 'hwpx-edit', 'green-mail', 'other'];
 const BODY_MIN = 5, BODY_MAX = 2000, CONTACT_MAX = 100;
 const PER_HOUR = 5;            // 같은 사람이 한 시간에 보낼 수 있는 수
 const MIN_ELAPSED = 3000;      // 페이지를 연 뒤 이보다 빨리 보내면 봇으로 본다 (ms)

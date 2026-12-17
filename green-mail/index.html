@@ -218,6 +218,7 @@
   // 최종 양식: A 이름 | B 우편번호 | C 주소 | D 상세주소 (제목과 상관없이 열 순서)
   const LABELS = ['이름', '우편번호', '주소', '상세주소'];
   const LIMIT_NAME = 15, LIMIT_DETAIL = 15;
+  const BANNED = /[@&]/g;   // A~D열 금지 문자 (자동 수정 없음)
   const len = v => Array.from(v).length;
 
   const $ = id => document.getElementById(id);
@@ -230,6 +231,7 @@
     'A열 이름: ' + LIMIT_NAME + '자 이하 <span class="how">자동 수정: ' + LIMIT_NAME + '자로 자름</span><br>' +
     'C열 주소: 도로명(…로·길) 또는 읍·면·동(리)까지 <span class="how">자동 수정: 뒤쪽을 D열 앞으로</span><br>' +
     'D열 상세주소: ' + LIMIT_DETAIL + '자 이하 <span class="how">직접 수정</span><br>' +
+    'A~D열: 특수문자 @ & 사용 불가 <span class="how">직접 수정</span><br>' +
     'E열 이후: D열에 합친 뒤 열 삭제 <span class="how">자동 수정: C·D에 이미 있거나 겹치는 내용은 생략</span>';
 
   let ctx = null;      // {file, files, sheetPath, doc, cells}
@@ -400,15 +402,17 @@
   // ── 검사 ────────────────────────────────────────────────
   // 칸별 검사: 통과하면 '', 아니면 이유
   function itemBad(it){
-    const v = it.input.value;
-    if(it.col === 0 && len(v) > LIMIT_NAME) return LIMIT_NAME + '자 초과';
+    const v = it.input.value, why = [];
+    const ban = v.match(BANNED);
+    if(ban) why.push('금지 문자 ' + [...new Set(ban)].join(' '));
+    if(it.col === 0 && len(v) > LIMIT_NAME) why.push(LIMIT_NAME + '자 초과');
     if(it.col === 2 && norm(v)){
       const sp = splitAddr(v);
-      if(!sp) return '도로명·읍면동 없음';
-      if(sp.rest) return '뒤쪽은 상세주소로';
+      if(!sp) why.push('도로명·읍면동 없음');
+      else if(sp.rest) why.push('뒤쪽은 상세주소로');
     }
-    if(it.col === 3 && len(v) > LIMIT_DETAIL) return LIMIT_DETAIL + '자 초과';
-    return '';
+    if(it.col === 3 && len(v) > LIMIT_DETAIL) why.push(LIMIT_DETAIL + '자 초과');
+    return why.join(', ');
   }
   const extrasLeft = r => !r.merged && r.extras.some(x => norm(x.value));
   const rowBad = r => r.it.some(it => itemBad(it)) || extrasLeft(r);

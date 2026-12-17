@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>엑셀 편집 잠금 해제</title>
+<title>보호 해제하기</title>
 <meta name="description" content="비밀번호 없이 엑셀 시트·통합문서 편집 보호를 해제합니다. 파일은 서버로 전송되지 않습니다.">
 <style>
   :root{
@@ -129,7 +129,7 @@
 <body>
 <div class="frame">
   <header>
-    <h1>엑셀 편집 잠금 해제</h1>
+    <h1>보호 해제하기</h1>
     <a class="tag" href="/" style="color:inherit;text-decoration:none">← tool.yool.me</a>
   </header>
   <div class="body">
@@ -149,7 +149,7 @@
       <b>비밀번호 없이</b> 시트 보호·통합문서 보호·수정 암호(읽기 전용 권장)를 해제합니다.
       편집 잠금은 실제 암호화가 아니라 잠금 표시일 뿐이라 암호가 필요 없습니다.<br><br>
       <b>열기 암호</b>(파일 열 때 비번을 묻는 것)는 이 도구로 풀 수 없습니다 →
-      <a href="/xlsx-unlock/" style="color:var(--amber)">암호 해제 도구</a>를 쓰세요.<br><br>
+      <a href="/xlsx-unlock/" style="color:var(--amber)">암호 없애기</a>를 쓰세요.<br><br>
       모든 처리는 <b>브라우저 안에서만</b> 이루어집니다. 파일은 서버로 전송되지 않습니다.<br>
       <b>tool.yool.me</b> · 공무원 업무 도구 · <a href="/feedback/?tool=xlsx-unprotect" style="color:var(--amber)">건의하기</a>
     </div>
@@ -227,7 +227,7 @@
   function unprotect(buf){
     // 열기 암호가 걸린 파일은 zip이 아니라 OLE(CFB) 컨테이너다.
     if(buf[0]===0xD0 && buf[1]===0xCF && buf[2]===0x11 && buf[3]===0xE0){
-      throw new Error('이 파일은 열기 암호로 암호화되어 있습니다. 먼저 암호 해제 도구를 사용하세요.');
+      throw new Error('이 파일은 열기 암호로 암호화되어 있습니다. 먼저 "암호 없애기"를 사용하세요.');
     }
     if(!(buf[0]===0x50 && buf[1]===0x4B)){
       throw new Error('엑셀(xlsx/xlsm) 파일 형식이 아닙니다.');

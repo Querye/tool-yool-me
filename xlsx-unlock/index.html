@@ -166,6 +166,12 @@
   }
   .note b{color:var(--ink)}
   input[type=file]{display:none}
+  .tabs{display:flex;margin-bottom:16px;border:2px solid var(--line)}
+  .tabs button{flex:1;border:0;background:#f0ece0;color:var(--ink);font-family:inherit;font-size:13px;font-weight:700;padding:10px;cursor:pointer}
+  .tabs button + button{border-left:2px solid var(--line)}
+  .tabs button.on{background:var(--ink);color:var(--paper)}
+  .tabs button:not(.on):hover{background:#fff}
+  .hide{display:none}
 </style>
 </head>
 <body>
@@ -176,15 +182,24 @@
   </header>
   <div class="body">
 
+    <div class="tabs">
+      <button id="tabDec" class="on">암호 없애기</button>
+      <button id="tabEnc">암호 넣기</button>
+    </div>
+
     <div class="drop" id="drop">
       <div class="big">파일을 여기에 끌어다 놓기</div>
-      <div class="sub">또는 눌러서 선택 · .xlsx / .xlsm<br>열기 암호가 걸린 파일</div>
+      <div class="sub" id="dropSub">또는 눌러서 선택 · .xlsx / .xlsm<br>열기 암호가 걸린 파일</div>
       <div class="file" id="fileName"></div>
       <input type="file" id="fileInput" accept=".xlsx,.xlsm,.xltx,.xltm,.docx,.pptx">
     </div>
 
     <label class="fld" for="pw">암호</label>
     <input type="password" id="pw" placeholder="파일을 열 때 쓰는 암호" autocomplete="off">
+    <div id="pw2Wrap" class="hide">
+      <label class="fld" for="pw2">암호 확인</label>
+      <input type="password" id="pw2" placeholder="같은 암호를 한 번 더" autocomplete="off">
+    </div>
     <div class="row">
       <span class="show" id="toggle">□ 암호 표시</span>
     </div>
@@ -196,8 +211,10 @@
 
     <div class="note">
       파일과 암호는 이 창을 벗어나지 않습니다. 서버로 아무것도 전송하지 않으며,
-      브라우저 안에서만 복호화합니다. <b>암호를 아는 본인 파일에만</b> 사용하세요.
-      결과는 <b>_unlocked</b>가 붙은 새 파일로 저장되고 원본은 그대로 남습니다.
+      브라우저 안에서만 처리합니다. <b>암호를 아는 본인 파일에만</b> 사용하세요.
+      결과는 <b>_unlocked</b>(암호 없애기) 또는 <b>_locked</b>(암호 넣기)가 붙은 새 파일로 저장되고 원본은 그대로 남습니다.<br><br>
+      <b>암호 넣기</b>는 엑셀과 같은 방식(AES-256)으로 열기 암호를 겁니다. .xlsx/.xlsm/.docx/.pptx 지원, .xls는 미지원.
+      암호를 잊으면 이 도구로도 열 수 없습니다.
       <br><br>
       <b>tool.yool.me</b> · 공무원 업무 도구 · <a href="/feedback/?tool=xlsx-unlock" style="color:var(--amber)">건의하기</a>
     </div>
@@ -212,8 +229,25 @@ const $ = (id) => document.getElementById(id);
 const drop = $('drop'), fileInput = $('fileInput'), fileName = $('fileName');
 const pw = $('pw'), go = $('go'), statusEl = $('status');
 const bar = $('bar'), barFill = $('barFill'), toggle = $('toggle');
+const pw2 = $('pw2'), pw2Wrap = $('pw2Wrap'), dropSub = $('dropSub');
+const tabDec = $('tabDec'), tabEnc = $('tabEnc');
 
 let currentFile = null;
+let mode = 'dec';   // dec: 암호 없애기, enc: 암호 넣기
+
+function setMode(m){
+  mode = m;
+  tabDec.classList.toggle('on', m === 'dec');
+  tabEnc.classList.toggle('on', m === 'enc');
+  pw2Wrap.classList.toggle('hide', m !== 'enc');
+  dropSub.innerHTML = m === 'dec' ? '또는 눌러서 선택 · .xlsx / .xlsm<br>열기 암호가 걸린 파일'
+                                  : '또는 눌러서 선택 · .xlsx / .xlsm / .docx / .pptx<br>암호가 없는 파일';
+  pw.placeholder = m === 'dec' ? '파일을 열 때 쓰는 암호' : '새로 걸 암호';
+  go.textContent = m === 'dec' ? '암호 제거하고 내려받기' : '암호 넣고 내려받기';
+  status('', ''); refresh();
+}
+tabDec.addEventListener('click', () => setMode('dec'));
+tabEnc.addEventListener('click', () => setMode('enc'));
 
 /* ---------- UI 배선 ---------- */
 drop.addEventListener('click', () => fileInput.click());
@@ -230,6 +264,7 @@ drop.addEventListener('drop', e => {
 toggle.addEventListener('click', () => {
   const show = pw.type === 'password';
   pw.type = show ? 'text' : 'password';
+  pw2.type = pw.type;
   toggle.textContent = (show ? '■' : '□') + ' 암호 표시';
 });
 
@@ -240,8 +275,10 @@ function setFile(f){
   refresh();
   status('', '');
 }
-function refresh(){ go.disabled = !(currentFile && pw.value.length); }
+function refresh(){ go.disabled = !(currentFile && pw.value.length && (mode === 'dec' || pw2.value.length)); }
 pw.addEventListener('input', refresh);
+pw2.addEventListener('input', refresh);
+pw2.addEventListener('keydown', e => { if (e.key==='Enter' && !go.disabled) run(); });
 pw.addEventListener('keydown', e => { if (e.key==='Enter' && !go.disabled) run(); });
 
 function status(kind, msg){
@@ -258,6 +295,7 @@ function progress(p){
 go.addEventListener('click', run);
 
 async function run(){
+  if (mode === 'enc') return runEnc();
   go.disabled = true;
   try{
     status('work', '파일 읽는 중…');
@@ -322,10 +360,11 @@ async function run(){
   }
 }
 
-function outName(name){
+function outName(name, tag){
+  tag = tag || '_unlocked';
   const dot = name.lastIndexOf('.');
-  if (dot<0) return name + '_unlocked';
-  return name.slice(0,dot) + '_unlocked' + name.slice(dot);
+  if (dot<0) return name + tag;
+  return name.slice(0,dot) + tag + name.slice(dot);
 }
 function download(bytes, name){
   const blob = new Blob([bytes], {type:'application/octet-stream'});
@@ -450,6 +489,215 @@ async function aesCbcDec(key, iv, data){
 /* ---------- 유틸 ---------- */
 function concat(a,b){ const o=new Uint8Array(a.length+b.length); o.set(a,0); o.set(b,a.length); return o; }
 function eqPrefix(a,b){ const n=Math.min(a.length,b.length); for(let i=0;i<n;i++) if(a[i]!==b[i]) return false; return true; }
+
+/* ---------- 암호 넣기 (ECMA-376 Agile, AES-256 / SHA-512) ---------- */
+async function runEnc(){
+  go.disabled = true;
+  try{
+    if (pw.value !== pw2.value) throw new Error('두 암호가 서로 다릅니다.');
+    if (pw.value.length > 255) throw new Error('암호는 255자 이하로 입력하세요.');
+    status('work', '파일 읽는 중…');
+    progress(0);
+    const buf = new Uint8Array(await currentFile.arrayBuffer());
+    if (buf[0]===0xD0 && buf[1]===0xCF && buf[2]===0x11 && buf[3]===0xE0)
+      throw new Error('이미 암호가 걸려 있거나 .xls(예전 형식) 파일입니다. .xls는 엑셀에서 .xlsx로 저장한 뒤 사용하세요.');
+    if (!(buf[0]===0x50 && buf[1]===0x4B)) throw new Error('엑셀(.xlsx) 파일이 아니거나 형식을 알 수 없습니다.');
+
+    status('work', '키 만드는 중… (반복 100,000회)');
+    await tick();
+    const out = await encryptOOXML(buf, pw.value, p => progress(p * 0.9));
+    progress(1);
+    download(out, outName(currentFile.name, '_locked'));
+    status('ok', '완료. 암호가 걸린 파일을 내려받았습니다. 엑셀에서 열 때 방금 입력한 암호를 넣으세요.');
+    setTimeout(()=>progress(null), 800);
+  }catch(err){
+    progress(null);
+    status('err', err.message || String(err));
+  }finally{
+    refresh();
+  }
+}
+
+const BK_HMAC_KEY = new Uint8Array([0x5f,0xb2,0xad,0x01,0x0c,0xb9,0xe1,0xf6]);
+const BK_HMAC_VAL = new Uint8Array([0xa0,0x67,0x7f,0x02,0xb2,0x2c,0x84,0x33]);
+const rand = n => crypto.getRandomValues(new Uint8Array(n));
+const b64e = u => { let s=''; for (let i=0;i<u.length;i+=0x8000) s += String.fromCharCode.apply(null, u.subarray(i,i+0x8000)); return btoa(s); };
+const sha512 = async d => new Uint8Array(await crypto.subtle.digest('SHA-512', d));
+
+// AES-256-CBC, 패딩 없음 (입력은 16의 배수)
+async function aesCbcEnc(key, iv, data){
+  const k = await crypto.subtle.importKey('raw', key, 'AES-CBC', false, ['encrypt']);
+  const c = new Uint8Array(await crypto.subtle.encrypt({name:'AES-CBC', iv}, k, data));
+  return c.subarray(0, data.length);   // WebCrypto가 붙인 PKCS7 블록 제거
+}
+const pad16 = d => { const n = Math.ceil(d.length/16)*16 || 16; if (n === d.length) return d; const o = new Uint8Array(n); o.set(d); return o; };
+
+async function encryptOOXML(plain, password, onProg){
+  const keySalt = rand(16), pwSalt = rand(16);
+  const secretKey = rand(32), verifier = rand(16), hmacKey = rand(64);
+
+  // 암호 → 반복 해시 (1회) → 블록 키 3종
+  const pwBytes = new Uint8Array(password.length*2);
+  for (let i=0;i<password.length;i++){ const c=password.charCodeAt(i); pwBytes[i*2]=c&0xff; pwBytes[i*2+1]=c>>8; }
+  let h = await sha512(concat(pwSalt, pwBytes));
+  const it = new Uint8Array(4), spin = 100000, step = 2000;
+  for (let i=0;i<spin;i++){
+    it[0]=i&0xff; it[1]=(i>>8)&0xff; it[2]=(i>>16)&0xff; it[3]=(i>>24)&0xff;
+    h = await sha512(concat(it, h));
+    if (i % step === 0){ onProg(i/spin); await tick(); }
+  }
+  const kOf = async bk => (await sha512(concat(h, bk))).subarray(0, 32);
+  const encVerIn  = await aesCbcEnc(await kOf(BK_VIN),  pwSalt, verifier);
+  const encVerVal = await aesCbcEnc(await kOf(BK_VVAL), pwSalt, await sha512(verifier));
+  const encKey    = await aesCbcEnc(await kOf(BK_KEY),  pwSalt, secretKey);
+
+  // 패키지 암호화: 4096바이트 구간마다 IV = SHA512(keySalt + 구간번호)
+  const SEG = 4096, encLen = Math.ceil(plain.length/16)*16;
+  const pkg = new Uint8Array(8 + encLen);
+  let total = plain.length;
+  for (let i=0;i<8;i++){ pkg[i] = total % 256; total = Math.floor(total/256); }
+  const blk = new Uint8Array(4);
+  for (let off=0, bn=0; off<plain.length; off+=SEG, bn++){
+    blk[0]=bn&0xff; blk[1]=(bn>>8)&0xff; blk[2]=(bn>>16)&0xff; blk[3]=(bn>>24)&0xff;
+    const iv = (await sha512(concat(keySalt, blk))).subarray(0, 16);
+    pkg.set(await aesCbcEnc(secretKey, iv, pad16(plain.subarray(off, off+SEG))), 8 + off);
+  }
+
+  // 무결성: HMAC-SHA512(EncryptedPackage 전체)
+  const hk = await crypto.subtle.importKey('raw', hmacKey, {name:'HMAC', hash:'SHA-512'}, false, ['sign']);
+  const hmac = new Uint8Array(await crypto.subtle.sign('HMAC', hk, pkg));
+  const encHmacKey = await aesCbcEnc(secretKey, (await sha512(concat(keySalt, BK_HMAC_KEY))).subarray(0,16), hmacKey);
+  const encHmacVal = await aesCbcEnc(secretKey, (await sha512(concat(keySalt, BK_HMAC_VAL))).subarray(0,16), hmac);
+
+  const A = 'saltSize="16" blockSize="16" keyBits="256" hashSize="64" cipherAlgorithm="AES" cipherChaining="ChainingModeCBC" hashAlgorithm="SHA512"';
+  const xml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n' +
+    '<encryption xmlns="http://schemas.microsoft.com/office/2006/encryption" xmlns:p="http://schemas.microsoft.com/office/2006/keyEncryptor/password" xmlns:c="http://schemas.microsoft.com/office/2006/keyEncryptor/certificate">' +
+    '<keyData ' + A + ' saltValue="' + b64e(keySalt) + '"/>' +
+    '<dataIntegrity encryptedHmacKey="' + b64e(encHmacKey) + '" encryptedHmacValue="' + b64e(encHmacVal) + '"/>' +
+    '<keyEncryptors><keyEncryptor uri="http://schemas.microsoft.com/office/2006/keyEncryptor/password">' +
+    '<p:encryptedKey spinCount="100000" ' + A + ' saltValue="' + b64e(pwSalt) + '" encryptedVerifierHashInput="' + b64e(encVerIn) +
+    '" encryptedVerifierHashValue="' + b64e(encVerVal) + '" encryptedKeyValue="' + b64e(encKey) + '"/>' +
+    '</keyEncryptor></keyEncryptors></encryption>';
+  const info = concat(new Uint8Array([4,0,4,0,0x40,0,0,0]), new TextEncoder().encode(xml));
+
+  const hex = s => Uint8Array.from(s.match(/../g).map(x => parseInt(x, 16)));
+  return writeCFB([
+    { path:['\u0006DataSpaces','Version'], data: hex('3c0000004d006900630072006f0073006f00660074002e0043006f006e007400610069006e00650072002e004400610074006100530070006100630065007300010000000100000001000000') },
+    { path:['\u0006DataSpaces','DataSpaceMap'], data: hex('08000000010000006800000001000000000000002000000045006e0063007200790070007400650064005000610063006b00610067006500320000005300740072006f006e00670045006e006300720079007000740069006f006e004400610074006100530070006100630065000000') },
+    { path:['\u0006DataSpaces','DataSpaceInfo','StrongEncryptionDataSpace'], data: hex('0800000001000000320000005300740072006f006e00670045006e006300720079007000740069006f006e005400720061006e00730066006f0072006d000000') },
+    { path:['\u0006DataSpaces','TransformInfo','StrongEncryptionTransform','\u0006Primary'], data: hex('58000000010000004c0000007b00460046003900410033004600300033002d0035003600450046002d0034003600310033002d0042004400440035002d003500410034003100430031004400300037003200340036007d004e0000004d006900630072006f0073006f00660074002e0043006f006e007400610069006e00650072002e0045006e006300720079007000740069006f006e005400720061006e00730066006f0072006d00000001000000010000000100000000000000000000000000000004000000') },
+    { path:['EncryptionInfo'], data: info },
+    { path:['EncryptedPackage'], data: pkg },
+  ]);
+}
+
+/* ---------- OLE(CFB) 쓰기: v3, 512바이트 섹터, 4096 미만은 미니 스트림 ---------- */
+function writeCFB(files){
+  const SS = 512, MS = 64, CUT = 4096;
+  const END = 0xFFFFFFFE, FREE = 0xFFFFFFFF, FATSECT = 0xFFFFFFFD, DIFSECT = 0xFFFFFFFC, NONE = 0xFFFFFFFF;
+  // 디렉터리 트리
+  const root = { name:'Root Entry', type:5, kids:[] };
+  const nodes = [root];
+  for (const f of files){
+    let cur = root;
+    f.path.forEach((nm, i) => {
+      const leaf = i === f.path.length - 1;
+      let n = cur.kids.find(k => k.name === nm);
+      if (!n){ n = { name:nm, type: leaf ? 2 : 1, kids:[], data: leaf ? f.data : null }; cur.kids.push(n); nodes.push(n); }
+      cur = n;
+    });
+  }
+  nodes.forEach((n, i) => n.id = i);
+  // 형제 정렬: 이름 길이 → 대문자 비교. 오른쪽 형제로 잇고 모두 검정.
+  const cmp = (a, b) => a.name.length - b.name.length || (a.name.toUpperCase() < b.name.toUpperCase() ? -1 : a.name.toUpperCase() > b.name.toUpperCase() ? 1 : 0);
+  nodes.forEach(n => {
+    n.left = NONE; n.right = NONE; n.child = NONE;
+    if (n.kids.length){ n.kids.sort(cmp); n.child = n.kids[0].id; }
+  });
+  nodes.forEach(n => n.kids.forEach((k, i) => { k.right = i + 1 < n.kids.length ? n.kids[i + 1].id : NONE; }));
+
+  // 미니 스트림 배치
+  const streams = nodes.filter(n => n.type === 2);
+  const small = streams.filter(n => n.data.length < CUT), big = streams.filter(n => n.data.length >= CUT);
+  const miniFat = []; let miniLen = 0;
+  small.forEach(n => {
+    const cnt = Math.max(1, Math.ceil(n.data.length / MS));
+    n.start = n.data.length ? miniLen / MS : END;
+    if (!n.data.length) return;
+    for (let i=0;i<cnt;i++) miniFat.push(i + 1 < cnt ? n.start + i + 1 : END);
+    miniLen += cnt * MS;
+  });
+  const miniBytes = new Uint8Array(miniLen);
+  small.forEach(n => { if (n.data.length) miniBytes.set(n.data, n.start * MS); });
+
+  const secs = len => Math.ceil(len / SS);
+  const nMiniFat = secs(miniFat.length * 4), nDir = secs(nodes.length * 128), nMini = secs(miniLen);
+  const nBig = big.reduce((a, n) => a + secs(n.data.length), 0);
+  const content = nMiniFat + nDir + nMini + nBig;
+  // FAT/DIFAT 섹터 수 (서로 의존하므로 반복 계산)
+  let nFat = 1, nDif = 0;
+  for (;;){
+    const total = content + nFat + nDif;
+    const needFat = Math.ceil(total / (SS / 4));
+    const needDif = needFat > 109 ? Math.ceil((needFat - 109) / (SS / 4 - 1)) : 0;
+    if (needFat === nFat && needDif === nDif) break;
+    nFat = needFat; nDif = needDif;
+  }
+  const total = nDif + nFat + content;
+  const fat = new Uint32Array(nFat * SS / 4).fill(FREE);
+  let p = 0;
+  const difStart = nDif ? p : END;
+  for (let i=0;i<nDif;i++) fat[p++] = DIFSECT;
+  const fatStart = p;
+  for (let i=0;i<nFat;i++) fat[p++] = FATSECT;
+  const chainOf = n => { const s = p; for (let i=0;i<n;i++){ fat[p] = i + 1 < n ? p + 1 : END; p++; } return n ? s : END; };
+  const miniFatStart = chainOf(nMiniFat);
+  const dirStart = chainOf(nDir);
+  root.start = chainOf(nMini);
+  root.size = miniLen;
+  big.forEach(n => { n.start = chainOf(secs(n.data.length)); });
+
+  const out = new Uint8Array(512 + total * SS);
+  const dv = new DataView(out.buffer);
+  const off = s => 512 + s * SS;
+  // 헤더
+  out.set([0xD0,0xCF,0x11,0xE0,0xA1,0xB1,0x1A,0xE1], 0);
+  dv.setUint16(24, 0x003E, true); dv.setUint16(26, 3, true); dv.setUint16(28, 0xFFFE, true);
+  dv.setUint16(30, 9, true); dv.setUint16(32, 6, true);
+  dv.setUint32(44, nFat, true); dv.setUint32(48, dirStart, true);
+  dv.setUint32(56, CUT, true); dv.setUint32(60, nMiniFat ? miniFatStart : END, true); dv.setUint32(64, nMiniFat, true);
+  dv.setUint32(68, difStart, true); dv.setUint32(72, nDif, true);
+  const fatIds = []; for (let i=0;i<nFat;i++) fatIds.push(fatStart + i);
+  for (let i=0;i<109;i++) dv.setUint32(76 + i*4, i < fatIds.length ? fatIds[i] : FREE, true);
+  // DIFAT 섹터
+  for (let d=0; d<nDif; d++){
+    const base = off(difStart + d);
+    for (let k=0; k<127; k++){ const id = fatIds[109 + d*127 + k]; dv.setUint32(base + k*4, id == null ? FREE : id, true); }
+    dv.setUint32(base + 508, d + 1 < nDif ? difStart + d + 1 : END, true);
+  }
+  // FAT
+  for (let i=0;i<fat.length;i++) dv.setUint32(off(fatStart) + i*4, fat[i], true);
+  // 미니 FAT
+  if (nMiniFat){
+    const mf = new Uint32Array(nMiniFat * SS / 4).fill(FREE); mf.set(miniFat);
+    for (let i=0;i<mf.length;i++) dv.setUint32(off(miniFatStart) + i*4, mf[i], true);
+  }
+  // 디렉터리
+  for (let i=0; i<nDir*4; i++){
+    const e = off(dirStart) + i*128, n = nodes[i];
+    if (!n){ dv.setUint32(e+68, NONE, true); dv.setUint32(e+72, NONE, true); dv.setUint32(e+76, NONE, true); continue; }
+    for (let k=0;k<n.name.length;k++) dv.setUint16(e + k*2, n.name.charCodeAt(k), true);
+    dv.setUint16(e+64, (n.name.length + 1) * 2, true);
+    out[e+66] = n.type; out[e+67] = 1;
+    dv.setUint32(e+68, n.left, true); dv.setUint32(e+72, n.right, true); dv.setUint32(e+76, n.child, true);
+    if (n.type === 5){ dv.setUint32(e+116, nMini ? root.start : END, true); dv.setUint32(e+120, miniLen, true); }
+    else if (n.type === 2){ dv.setUint32(e+116, n.start, true); dv.setUint32(e+120, n.data.length, true); }
+  }
+  // 데이터
+  if (nMini) out.set(miniBytes, off(root.start));
+  big.forEach(n => out.set(n.data, off(n.start)));
+  return out;
+}
 
 /* ---------- OLE(CFB) 파서 ---------- */
 function parseOLE(buf){

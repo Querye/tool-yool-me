@@ -16,7 +16,8 @@
     --dim:#5c5a4e;
   }
   *{box-sizing:border-box;margin:0;padding:0}
-  html,body{height:100%}
+  html{height:100%}
+  body{min-height:100%}
   body{
     background:var(--paper);
     color:var(--ink);
@@ -189,9 +190,9 @@
 
     <div class="drop" id="drop">
       <div class="big">파일을 여기에 끌어다 놓기</div>
-      <div class="sub" id="dropSub">또는 눌러서 선택 · .xlsx / .xlsm<br>열기 암호가 걸린 파일</div>
+      <div class="sub" id="dropSub">또는 눌러서 선택 · .xls / .xlsx / .xlsm<br>열기 암호가 걸린 파일</div>
       <div class="file" id="fileName"></div>
-      <input type="file" id="fileInput" accept=".xlsx,.xlsm,.xltx,.xltm,.docx,.pptx">
+      <input type="file" id="fileInput" accept=".xls,.xlsx,.xlsm,.xltx,.xltm,.docx,.pptx">
     </div>
 
     <label class="fld" for="pw">암호</label>
@@ -213,7 +214,8 @@
       파일과 암호는 이 창을 벗어나지 않습니다. 서버로 아무것도 전송하지 않으며,
       브라우저 안에서만 처리합니다. <b>암호를 아는 본인 파일에만</b> 사용하세요.
       결과는 <b>_unlocked</b>(암호 없애기) 또는 <b>_locked</b>(암호 넣기)가 붙은 새 파일로 저장되고 원본은 그대로 남습니다.<br><br>
-      <b>암호 넣기</b>는 엑셀과 같은 방식(AES-256)으로 열기 암호를 겁니다. .xlsx/.xlsm/.docx/.pptx 지원, .xls는 미지원.
+      <b>암호 넣기</b>는 엑셀과 같은 방식(AES-256)으로 열기 암호를 겁니다. .xlsx/.xlsm/.docx/.pptx 지원.
+      <b>.xls</b>는 형식 한계로 보안이 약한 RC4 방식이며 암호는 15자까지입니다. 중요한 파일은 .xlsx로 저장한 뒤 거세요.
       암호를 잊으면 이 도구로도 열 수 없습니다.
       <br><br>
       <b>tool.yool.me</b> · 공무원 업무 도구 · <a href="/feedback/?tool=xlsx-unlock" style="color:var(--amber)">건의하기</a>
@@ -240,8 +242,8 @@ function setMode(m){
   tabDec.classList.toggle('on', m === 'dec');
   tabEnc.classList.toggle('on', m === 'enc');
   pw2Wrap.classList.toggle('hide', m !== 'enc');
-  dropSub.innerHTML = m === 'dec' ? '또는 눌러서 선택 · .xlsx / .xlsm<br>열기 암호가 걸린 파일'
-                                  : '또는 눌러서 선택 · .xlsx / .xlsm / .docx / .pptx<br>암호가 없는 파일';
+  dropSub.innerHTML = m === 'dec' ? '또는 눌러서 선택 · .xls / .xlsx / .xlsm<br>열기 암호가 걸린 파일'
+                                  : '또는 눌러서 선택 · .xls / .xlsx / .xlsm / .docx / .pptx<br>암호가 없는 파일';
   pw.placeholder = m === 'dec' ? '파일을 열 때 쓰는 암호' : '새로 걸 암호';
   go.textContent = m === 'dec' ? '암호 제거하고 내려받기' : '암호 넣고 내려받기';
   status('', ''); refresh();
@@ -313,6 +315,14 @@ async function run(){
 
     status('work', '암호화 정보 분석 중…');
     const ole = parseOLE(buf);
+    if (!ole.has('EncryptedPackage')){        // .xls
+      const plain = await decryptXls(buf, pw.value, p => progress(p));
+      progress(1);
+      download(plain, outName(currentFile.name));
+      status('ok', '완료. 암호 없는 파일을 내려받았습니다.');
+      setTimeout(()=>progress(null), 800);
+      return;
+    }
     const info = ole.getStream('EncryptionInfo');
     const pkg  = ole.getStream('EncryptedPackage');
 
@@ -499,13 +509,18 @@ async function runEnc(){
     status('work', '파일 읽는 중…');
     progress(0);
     const buf = new Uint8Array(await currentFile.arrayBuffer());
-    if (buf[0]===0xD0 && buf[1]===0xCF && buf[2]===0x11 && buf[3]===0xE0)
-      throw new Error('이미 암호가 걸려 있거나 .xls(예전 형식) 파일입니다. .xls는 엑셀에서 .xlsx로 저장한 뒤 사용하세요.');
-    if (!(buf[0]===0x50 && buf[1]===0x4B)) throw new Error('엑셀(.xlsx) 파일이 아니거나 형식을 알 수 없습니다.');
-
-    status('work', '키 만드는 중… (반복 100,000회)');
-    await tick();
-    const out = await encryptOOXML(buf, pw.value, p => progress(p * 0.9));
+    let out;
+    if (isOLE(buf)){
+      if (parseOLE(buf).has('EncryptedPackage')) throw new Error('이미 암호가 걸린 파일입니다.');
+      if (pw.value.length > 15) throw new Error('.xls 암호는 15자 이하만 됩니다.');
+      status('work', '암호 거는 중…');
+      out = await encryptXls(buf, pw.value, p => progress(p));
+    }else{
+      if (!(buf[0]===0x50 && buf[1]===0x4B)) throw new Error('엑셀 파일이 아니거나 형식을 알 수 없습니다.');
+      status('work', '키 만드는 중… (반복 100,000회)');
+      await tick();
+      out = await encryptOOXML(buf, pw.value, p => progress(p * 0.9));
+    }
     progress(1);
     download(out, outName(currentFile.name, '_locked'));
     status('ok', '완료. 암호가 걸린 파일을 내려받았습니다. 엑셀에서 열 때 방금 입력한 암호를 넣으세요.');
@@ -699,6 +714,218 @@ function writeCFB(files){
   return out;
 }
 
+/* ---------- .xls (BIFF8) 암호: RC4 CryptoAPI 읽기·쓰기, 구형 RC4 읽기 ---------- */
+const isOLE = b => b[0]===0xD0 && b[1]===0xCF && b[2]===0x11 && b[3]===0xE0;
+const XLS_NOENC = new Set([0x0809, 0x002F, 0x0194, 0x0195, 0x00E1, 0x0196, 0x0138]); // 본문을 암호화하지 않는 레코드
+const viewOf = u => new DataView(u.buffer, u.byteOffset, u.byteLength);
+const utf16 = s => { const o = new Uint8Array(s.length*2); for (let i=0;i<s.length;i++){ const c=s.charCodeAt(i); o[i*2]=c&255; o[i*2+1]=c>>8; } return o; };
+const le32 = n => new Uint8Array([n&255, (n>>>8)&255, (n>>>16)&255, (n>>>24)&255]);
+const sha1 = async d => new Uint8Array(await crypto.subtle.digest('SHA-1', d));
+
+function rc4(key, n){            // 키스트림 n바이트
+  const S = new Uint8Array(256); for (let i=0;i<256;i++) S[i]=i;
+  for (let i=0,j=0;i<256;i++){ j=(j+S[i]+key[i%key.length])&255; const t=S[i]; S[i]=S[j]; S[j]=t; }
+  const o = new Uint8Array(n);
+  for (let k=0,i=0,j=0;k<n;k++){ i=(i+1)&255; j=(j+S[i])&255; const t=S[i]; S[i]=S[j]; S[j]=t; o[k]=S[(S[i]+S[j])&255]; }
+  return o;
+}
+function md5(data){
+  const R=[7,12,17,22,5,9,14,20,4,11,16,23,6,10,15,21];
+  const n=data.length, buf=new Uint8Array(((n+8>>6)+1)*64); buf.set(data); buf[n]=0x80;
+  const dv=viewOf(buf); dv.setUint32(buf.length-8,(n*8)>>>0,true);
+  let a0=0x67452301,b0=0xefcdab89|0,c0=0x98badcfe|0,d0=0x10325476;
+  for (let p=0;p<buf.length;p+=64){
+    let A=a0,B=b0,C=c0,D=d0;
+    for (let i=0;i<64;i++){
+      let F,g; const r=i>>4;
+      if(r===0){F=(B&C)|(~B&D);g=i;} else if(r===1){F=(D&B)|(~D&C);g=(5*i+1)&15;}
+      else if(r===2){F=B^C^D;g=(3*i+5)&15;} else {F=C^(B|~D);g=(7*i)&15;}
+      const K=Math.floor(Math.abs(Math.sin(i+1))*4294967296);
+      F=(F+A+K+dv.getUint32(p+g*4,true))|0; A=D; D=C; C=B;
+      const s=R[r*4+(i&3)]; B=(B+((F<<s)|(F>>>(32-s))))|0;
+    }
+    a0=(a0+A)|0; b0=(b0+B)|0; c0=(c0+C)|0; d0=(d0+D)|0;
+  }
+  const o=new Uint8Array(16), ov=viewOf(o); [a0,b0,c0,d0].forEach((x,i)=>ov.setInt32(i*4,x,true)); return o;
+}
+
+// 블록 번호 → RC4 키
+async function capiKey(password, salt, bits){
+  const h = await sha1(concat(salt, utf16(password))), n = bits/8;
+  return async b => {
+    const k = (await sha1(concat(h, le32(b)))).slice(0, n);
+    return bits === 40 ? concat(k, new Uint8Array(11)) : k;
+  };
+}
+function rc4StdKey(password, salt){
+  const t = md5(utf16(password)).slice(0,5), rep = new Uint8Array(21*16);
+  for (let i=0;i<16;i++){ rep.set(t, i*21); rep.set(salt, i*21+5); }
+  const h = md5(rep).slice(0,5);
+  return async b => md5(concat(h, le32(b)));
+}
+
+// 스트림 전체에 키스트림을 적용 (암호화·복호화 동일). 1024바이트마다 키를 바꾼다.
+async function xorBiff(st, keyOf, onProg){
+  const dv = viewOf(st), skip = new Uint8Array(st.length);
+  let p = 0;
+  while (p + 4 <= st.length){
+    const type = dv.getUint16(p,true), end = Math.min(p + 4 + dv.getUint16(p+2,true), st.length);
+    if (type === 0){ skip.fill(1, p); break; }     // 끝의 채움 영역
+    skip.fill(1, p, p+4);
+    if (XLS_NOENC.has(type)) skip.fill(1, p, end);
+    else if (type === 0x0085) skip.fill(1, p+4, p+8);   // 시트 위치
+    p = end;
+  }
+  for (let b=0; b*1024 < st.length; b++){
+    const o = b*1024, n = Math.min(1024, st.length-o), ks = rc4(await keyOf(b), n);
+    for (let i=0;i<n;i++) if (!skip[o+i]) st[o+i] ^= ks[i];
+    if (b % 256 === 0){ onProg(o/st.length); await tick(); }
+  }
+}
+
+// FILEPASS를 넣거나 뺀 만큼 절대 위치값 이동: 시트 위치, INDEX, EXTSST
+function shiftBiff(st, d){
+  const dv = viewOf(st), add = o => { const v = dv.getUint32(o,true); if (v) dv.setUint32(o, v+d, true); };
+  for (let p=0; p+4 <= st.length; ){
+    const type = dv.getUint16(p,true), size = dv.getUint16(p+2,true), q = p+4, end = q+size;
+    if (type === 0 || end > st.length) break;
+    if (type === 0x0085) add(q);
+    else if (type === 0x020B) for (let k=q+12; k+4<=end; k+=4) add(k);
+    else if (type === 0x00FF) for (let k=q+2; k+8<=end; k+=8) add(k);
+    p = end;
+  }
+}
+
+function findFilePass(st){
+  const dv = viewOf(st);
+  if (dv.getUint16(0,true) !== 0x0809 || dv.getUint16(4,true) !== 0x0600)
+    throw new Error('Excel 97 이후 형식의 .xls만 지원합니다.');
+  let p = 4 + dv.getUint16(2,true), insert = p;
+  while (p + 4 <= st.length){
+    const type = dv.getUint16(p,true), size = dv.getUint16(p+2,true);
+    if (type === 0x002F) return { at:p, len:4+size };
+    if (type === 0x000A) break;
+    p += 4 + size;
+    if (type === 0x0086 && insert === p - 4 - size) insert = p;   // WRITEPROT 뒤
+  }
+  return { at:-1, insert };
+}
+
+async function encryptXls(buf, password, onProg){
+  const ole = openOLE(buf), src = ole.data, fp = findFilePass(src);
+  if (fp.at >= 0) throw new Error('이미 암호가 걸린 .xls 파일입니다.');
+  const salt = rand(16), ver = rand(16), keyOf = await capiKey(password, salt, 128);
+  const v = concat(ver, await sha1(ver)), ks = rc4(await keyOf(0), 36);
+  for (let i=0;i<36;i++) v[i] ^= ks[i];
+  const csp = utf16('Microsoft Enhanced Cryptographic Provider v1.0\0');
+  // 0x0C = CryptoAPI + 문서 속성(작성자 등)은 암호화하지 않음
+  const parts = [ new Uint8Array([1,0, 2,0, 2,0]), le32(0x0C), le32(32+csp.length),
+    ...[0x0C, 0, 0x6801, 0x8004, 128, 1, 0, 0].map(le32), csp, le32(16), salt, v.slice(0,16), le32(20), v.slice(16) ];
+  const body = parts.reduce(concat);
+  const rec = concat(new Uint8Array([0x2F, 0, body.length&255, body.length>>8]), body);
+  // 끝의 0 채움이 4의 배수가 아니면 못 읽는 프로그램이 있어 길이를 맞춘다
+  let end = 0; const sv = viewOf(src);
+  while (end + 4 <= src.length && sv.getUint16(end,true)) end += 4 + sv.getUint16(end+2,true);
+  const pad = end < src.length ? (4 - (src.length - end) % 4) % 4 : 0;
+  const st = new Uint8Array(src.length + rec.length + pad);
+  st.set(src.subarray(0, fp.insert)); st.set(rec, fp.insert); st.set(src.subarray(fp.insert), fp.insert + rec.length);
+  shiftBiff(st, rec.length);
+  await xorBiff(st, keyOf, onProg);
+  return ole.replace(st);
+}
+
+async function decryptXls(buf, password, onProg){
+  const ole = openOLE(buf), st = ole.data.slice(), fp = findFilePass(st);
+  if (fp.at < 0) throw new Error('이 파일에는 열기 암호가 없습니다. (이미 잠겨 있지 않음)');
+  const dv = viewOf(st), q = fp.at + 4, major = dv.getUint16(q+2,true), minor = dv.getUint16(q+4,true);
+  if (dv.getUint16(q,true) !== 1) throw new Error('지원하지 않는 암호 방식입니다. (Excel 95 호환 XOR 방식)');
+  let keyOf, enc, ok;
+  if (major === 1 && minor === 1){
+    keyOf = rc4StdKey(password, st.slice(q+6, q+22));
+    enc = st.slice(q+22, q+54);
+  }else if (minor === 2 && major >= 2 && major <= 4){
+    const hs = dv.getUint32(q+10,true), h = q+14, w = h + hs;
+    if (dv.getUint32(h+8,true) !== 0x6801) throw new Error('지원하지 않는 .xls 암호화 방식입니다.');
+    const s = dv.getUint32(w,true);
+    keyOf = await capiKey(password, st.slice(w+4, w+4+s), dv.getUint32(h+16,true) || 40);
+    enc = concat(st.slice(w+4+s, w+20+s), st.slice(w+24+s, w+44+s));
+  }else throw new Error('지원하지 않는 .xls 암호화 방식입니다.');
+  const ks = rc4(await keyOf(0), enc.length);
+  for (let i=0;i<enc.length;i++) enc[i] ^= ks[i];
+  const vr = enc.slice(0,16), calc = enc.length === 32 ? md5(vr) : await sha1(vr);
+  ok = calc.every((x,i) => x === enc[16+i]);
+  if (!ok) throw new Error('암호가 일치하지 않습니다. 다시 확인해 주세요.');
+  await xorBiff(st, keyOf, onProg);
+  // FILEPASS 제거. 스트림 길이는 유지하고 끝을 0으로 채운다.
+  const out = new Uint8Array(st.length);
+  out.set(st.subarray(0, fp.at)); out.set(st.subarray(fp.at + fp.len), fp.at);
+  shiftBiff(out, -fp.len);
+  return ole.replace(out);
+}
+
+// 최상위 Workbook 스트림을 읽고, 나머지 구조는 그대로 둔 채 교체한다.
+function openOLE(src){
+  const dv = viewOf(src), END = 0xFFFFFFFE, FREE = 0xFFFFFFFF, u32 = o => dv.getUint32(o,true);
+  const SS = 1 << dv.getUint16(30,true), PER = SS/4, off = s => (s+1)*SS, CUT = u32(56);
+  if (SS !== 512) throw new Error('지원하지 않는 .xls 저장 구조입니다.');
+  // FAT 섹터 번호가 적힌 자리(헤더 109칸 + DIFAT 섹터)
+  const slots = []; for (let i=0;i<109;i++) slots.push(76+i*4);
+  for (let d=u32(68), k=u32(72); k>0 && d<0xFFFFFFFA; k--){
+    for (let i=0;i<PER-1;i++) slots.push(off(d)+i*4);
+    d = u32(off(d)+SS-4);
+  }
+  const used = slots.filter(o => u32(o) < 0xFFFFFFFA), fat = [];
+  used.forEach(o => { const b = off(u32(o)); for (let i=0;i<PER;i++) fat.push(b+i*4+4 <= src.length ? u32(b+i*4) : FREE); });
+  const chain = (s, t=fat) => { const c=[]; while (s < 0xFFFFFFFA && c.length <= t.length){ c.push(s); s = t[s]; } return c; };
+  const join = secs => { const o = new Uint8Array(secs.length*SS); secs.forEach((s,i) => o.set(src.subarray(off(s), off(s)+SS), i*SS)); return o; };
+  const dirSecs = chain(u32(48)), entOff = i => off(dirSecs[i>>2]) + (i&3)*128;
+  // 최상위 항목만 탐색 (첨부 개체 안의 Workbook과 구분)
+  const stack = [u32(entOff(0)+76)], seen = new Set(), top = {};
+  while (stack.length){
+    const i = stack.pop(); if (i >= dirSecs.length*4 || seen.has(i)) continue; seen.add(i);
+    const e = entOff(i), n = dv.getUint16(e+64,true); let nm='';
+    for (let k=0;k<n-2;k+=2) nm += String.fromCharCode(dv.getUint16(e+k,true));
+    top[nm.toUpperCase()] = e; stack.push(u32(e+68), u32(e+72));
+  }
+  const ent = top.WORKBOOK;
+  if (ent == null) throw new Error(top.BOOK != null ? 'Excel 97 이후 형식의 .xls만 지원합니다.' : '엑셀(.xls) 파일이 아니거나 형식을 알 수 없습니다.');
+  const size = u32(ent+120), start = u32(ent+116), mini = size < CUT;
+  let data;
+  if (mini){
+    const mfv = viewOf(join(chain(u32(60)))), mf = []; for (let i=0;i<mfv.byteLength;i+=4) mf.push(mfv.getUint32(i,true));
+    const ms = join(chain(u32(entOff(0)+116))), secs = chain(start, mf);
+    data = new Uint8Array(secs.length*64); secs.forEach((s,i) => data.set(ms.subarray(s*64, s*64+64), i*64));
+  }else data = join(chain(start));
+  data = data.slice(0, size);
+
+  function replace(st){
+    if (st.length < CUT) st = concat(st, new Uint8Array(CUT - st.length));   // 일반 섹터에 저장
+    const secs = mini ? [] : chain(start), need = Math.ceil(st.length/SS), added = [];
+    let nSec = Math.ceil(src.length/SS) - 1, scan = 0;
+    const take = () => {
+      while (scan < fat.length && fat[scan] !== FREE) scan++;
+      if (scan === fat.length){                       // FAT가 꽉 참 → FAT 섹터 추가
+        if (used.length + added.length >= slots.length) throw new Error('파일이 너무 커서 처리할 수 없습니다.');
+        const f = fat.length; for (let i=0;i<PER;i++) fat.push(FREE);
+        fat[f] = 0xFFFFFFFD; added.push(f); scan = f+1;
+      }
+      return scan++;
+    };
+    while (secs.length < need) secs.push(take());
+    secs.forEach((s,i) => { fat[s] = i+1 < secs.length ? secs[i+1] : END; });
+    nSec = Math.max(nSec, ...added.map(x => x+1)); secs.forEach(s => { nSec = Math.max(nSec, s+1); });
+    const out = new Uint8Array((nSec+1)*SS); out.set(src);
+    const od = viewOf(out);
+    added.forEach((f,i) => od.setUint32(slots[used.length+i], f, true));
+    od.setUint32(44, used.length + added.length, true);
+    used.map(o => u32(o)).concat(added).forEach((f,i) => { for (let j=0;j<PER;j++) od.setUint32(off(f)+j*4, fat[i*PER+j], true); });
+    secs.forEach((s,i) => { out.fill(0, off(s), off(s)+SS); out.set(st.subarray(i*SS, (i+1)*SS), off(s)); });
+    od.setUint32(ent+116, secs[0], true); od.setUint32(ent+120, st.length, true);
+    return out;
+  }
+  return { data, replace };
+}
+
 /* ---------- OLE(CFB) 파서 ---------- */
 function parseOLE(buf){
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
@@ -766,7 +993,7 @@ function parseOLE(buf){
     if(e.size < miniCutoff) return chain(e.start,0,miniFAT,readMini).subarray(0,e.size);
     return chain(e.start,0,FAT,readBig).subarray(0,e.size);
   }
-  return { getStream };
+  return { getStream, has: name => entries.some(x => x.name===name && x.type===2) };
 }
 </script>
 </body>
